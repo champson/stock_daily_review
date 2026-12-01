@@ -21,3 +21,5 @@ Wind补缺已验收：review.daily成功后、review.publish之前，按docs/win
 市场统计总览按 docs/market-matrix.md 计算：可转债及正股映射为可选 market_data；映射或行情失败须保留明确缺失说明。market_data.period_prices 使用官方年/月/周锚点盘后包及完整GBBQ事件包生成批量跨期价格，A股和去重正股按报告日口径调整期初价，转债使用原始报价价格收益；算法与限制见 docs/period-data.md。锚点或合格复权依据缺失时仅排除对应周期样本，不以当日涨幅或零补齐。具名转债等权保存为 market_data.special_indices，准确名称为“集思录转债等权”，只使用price_dt与price点位，接口volume是成交额，不作成交量。微盘股使用Wind MCP的万得微盘股日频等权指数8841431.WI，Wind标注为全收益指数，400只成份每日调仓等权；由review.wind plan/apply补入同一special_indices，按官方日历锚点计算各周期和BIAS25，保留全收益口径。同花顺正股等权尚未选定来源，不用其他样本均值代替。不采集个人实盘。GET返回的market_matrix是派生字段，发布读回仍核对原始report。
 
 成功SEPA归档若来自旧分析引擎，统一入口会校验原始输入并自动离线重放到私有 .revisions 版本目录，保留旧归档；使用返回的 output_dir 导出，不能绕过版本检查直接复用旧 report.json。首次价格突破日、放量确认日分别保留，后续放量或回踩不重置近期窗口。
+
+联合入口只创建一个主源适配器，市场模块与SEPA共享当次已验证的盘后包和完整GBBQ除权包，避免同次重复下载及版本不一致。历史盘后包使用私有work/cache/tdx-packages（可用--package-cache-dir指定）：验证精确日期、官方来源、获取时间、源版本、行数及SHA256，最长缓存7天；缓存损坏或过期时重新取精确日包。当日盘后包每次新运行重新获取，GBBQ只在本次进程共享，不跨日复用。SEPA在除权依据或RS输入不可用时提前停止候选行情采集，保留失败诊断和有效市场模块。

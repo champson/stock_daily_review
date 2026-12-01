@@ -13,6 +13,40 @@ DAY = "2026-11-18"
 
 
 class CombinedDailyTests(unittest.TestCase):
+    def test_market_and_sepa_share_successful_packets_and_events_without_second_download(self):
+        from review.a_stock_data import AStockData
+        from review.period_data import official_events
+        primary = AStockData({})
+        events = [{"market": "sh", "code": "600001", "date": DAY}]
+        with patch("review.a_stock_data.api.tdx_daily_package", return_value=[{"date": DAY}]) as packages, \
+                patch("review.a_stock_data.records", side_effect=lambda x: x), \
+                patch("review.period_data.urllib.request.urlopen") as download, \
+                patch("review.tdx_adjustments.decode_gbbq_zip", return_value=events), \
+                patch("review.sepa.calendar_mcp.configured_calendar_client", return_value=None):
+            download.return_value.__enter__.return_value.read.return_value = b"verified fixture"
+            download.return_value.__enter__.return_value.headers.get.return_value = None
+            packet = primary.package(DAY)
+            bundle = official_events(primary)
+            def sepa(day, root, **kwargs):
+                adapter = kwargs["calendar_factory"](None)
+                self.assertIs(adapter.package(day), packet)
+                self.assertIs(official_events(adapter), bundle)
+                return {"status": "failed", "stage": "analysis"}
+            with_sepa({"date": DAY, "status": "partial"}, "/unused", primary=primary, sepa_runner=sepa)
+            packages.assert_called_once_with(DAY)
+            download.assert_called_once()
+
+    def test_joint_entrypoint_passes_the_same_primary_to_market_and_sepa(self):
+        from review.daily import main
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary);config = root / "config.json"
+            config.write_text(json.dumps({"primary": {}}))
+            base = {"date": DAY, "status": "partial"}
+            with patch("review.daily.build_report", return_value=base) as market, \
+                    patch("review.daily.with_sepa", return_value=base) as sepa:
+                self.assertEqual(main(["--date", DAY, "--config", str(config), "--output", str(root / "report.json")]), 0)
+                self.assertIs(market.call_args.kwargs["primary"], sepa.call_args.kwargs["primary"])
+
     def test_sepa_delay_keeps_market_data_without_exposing_provider_errors(self):
         base = {"date": DAY, "status": "complete", "sections": {"indices": {"rows": ["existing"]}}}
         before = copy.deepcopy(base)

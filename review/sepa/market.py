@@ -219,6 +219,13 @@ def collect_market_returns(adapter, as_of):
     except FAILURES as exc:
         result["observations"].append("报告日官方样本不可用：" + str(exc)[:240])
         return result
+    # Verify the shared event snapshot before downloading three history packets.
+    try:
+        events, provenance = _events(adapter, as_of)
+        result["provenance"].append(provenance)
+    except FAILURES as exc:
+        result["observations"].append("官方除权依据不可用：" + str(exc)[:240] + "；未假设复权因子为1。")
+        return result
     prices, failed = {}, False
     for stamp in sorted(set(basis["anchors"].values())):
         try:
@@ -229,12 +236,6 @@ def collect_market_returns(adapter, as_of):
             result["observations"].append(stamp + " 官方历史日包不可用：" + str(exc)[:240])
     if failed:
         result["observations"].append("历史价格包未齐备，不以邻近日或缺失价格构造收益。")
-        return result
-    try:
-        events, provenance = _events(adapter, as_of)
-        result["provenance"].append(provenance)
-    except FAILURES as exc:
-        result["observations"].append("官方除权依据不可用：" + str(exc)[:240] + "；未假设复权因子为1。")
         return result
     excluded = Counter()
     for symbol, current in sorted(eligible.items()):

@@ -75,6 +75,18 @@ def fixtures(root, with_price=True):
 
 
 class DailyJobTests(unittest.TestCase):
+    def test_unavailable_rs_stops_before_candidate_quote_downloads(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            builder = Mock(side_effect=AssertionError("must not fetch candidates without RS"))
+            result = self.call(root, market_collector=lambda *args: {"status": "unavailable", "rows": []},
+                               report_builder=builder, **fixtures(root))
+            self.assertEqual(result["status"], "failed")
+            self.assertEqual(result["stage"], "market_returns")
+            self.assertTrue((Path(result["output_dir"]) / "inputs/market-returns.json").exists())
+            self.assertFalse((root / "archive" / DAY).exists())
+            builder.assert_not_called()
+
     def call(self, root, **kwargs):
         adapter = kwargs.pop("adapter", CalendarFixture())
         return run_daily(DAY, root / "archive", calendar_factory=lambda directory: adapter,
