@@ -239,7 +239,11 @@ def run_daily(day=None, output_root=None, *, config_path=None, price_dir=None,
                         if collector is None:
                             from .market import collect_market_returns
                             collector = collect_market_returns
-                        _private_json(market_path, collector(adapter, day))
+                        market_input = collector(adapter, day)
+                        _private_json(market_path, market_input)
+                        if not allow_unranked and market_input.get("status") == "unavailable":
+                            record["market_rs_status"] = "unavailable"
+                            raise ValueError("独立市场 RS 输入不可用；保留来源诊断，未继续下载候选行情。")
                 record["stage"] = "analysis"
                 report = (report_builder or build_report)(day, candidates, config, directory,
                     price_dir=price_dir, market_returns=market_path, charts=charts and bool(candidates))

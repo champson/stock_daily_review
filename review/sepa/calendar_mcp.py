@@ -267,13 +267,13 @@ def configured_calendar_client():
     return MCPClient(url, token)
 
 
-def default_calendar_adapter(archive_directory=None):
+def default_calendar_adapter(archive_directory=None, *, primary=None):
     """Keep packaged verified months available when the operator adds new ones."""
     from ..a_stock_data import AStockData
 
     packaged = Path(__file__).resolve().parents[2] / "config" / "calendars"
     directory = Path(archive_directory) if archive_directory is not None else packaged
-    adapter = AStockData({"tdx_official_calendar_fallback": True})
+    adapter = primary if primary is not None else AStockData({"tdx_official_calendar_fallback": True})
     if directory.resolve() != packaged:
         adapter = McpCalendarAdapter(adapter, archive_directory=packaged)
     return McpCalendarAdapter(adapter, client=configured_calendar_client(), archive_directory=directory)

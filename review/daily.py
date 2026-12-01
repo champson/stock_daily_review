@@ -35,15 +35,19 @@ def _sepa_failure_message(run):
     return "SEPA 本日未完成：" + detail + "；成功历史已保留，完整诊断见本次私有运行归档。"
 
 
-def with_sepa(report, archive_root, *, calendar_archive_dir=None, sepa_runner=None):
+def with_sepa(report, archive_root, *, calendar_archive_dir=None, sepa_runner=None, primary=None):
     """Keep valid market sections when SEPA is delayed; never reuse a stale day."""
     if report.get("skipped"):
         return report
     result = dict(report)
     stamp = datetime.now(ZoneInfo("Asia/Shanghai")).isoformat()
     try:
+        options = {}
+        if primary is not None:
+            from .sepa.calendar_mcp import default_calendar_adapter
+            options["calendar_factory"] = lambda directory: default_calendar_adapter(directory, primary=primary)
         run = (sepa_runner or run_daily)(report["date"], archive_root, charts=False,
-                                       calendar_archive_dir=calendar_archive_dir)
+                                       calendar_archive_dir=calendar_archive_dir, **options)
         if run["status"] not in {"completed", "completed_empty", "already_completed"}:
             result["sepa"] = unavailable(report["date"], stamp, _sepa_failure_message(run))
         else:
@@ -69,10 +73,15 @@ def main(argv=None):
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--sepa-archive", type=Path, default=Path("work/sepa/archive"))
     parser.add_argument("--calendar-archive-dir", type=Path, default=Path("work/sepa/calendar"))
+    parser.add_argument("--package-cache-dir", type=Path, default=Path("work/cache/tdx-packages"))
     args = parser.parse_args(argv)
     try:
-        base = build_report(json.loads(args.config.read_text()), args.date)
-        result = with_sepa(base, args.sepa_archive, calendar_archive_dir=args.calendar_archive_dir)
+        from .a_stock_data import AStockData
+        config = json.loads(args.config.read_text())
+        primary = AStockData(config["primary"], package_cache_directory=args.package_cache_dir)
+        base = build_report(config, args.date, primary=primary)
+        result = with_sepa(base, args.sepa_archive, calendar_archive_dir=args.calendar_archive_dir,
+                           primary=primary)
         args.output.parent.mkdir(parents=True, exist_ok=True)
         temporary = args.output.with_suffix(args.output.suffix + ".tmp")
         temporary.write_text(json.dumps(result, ensure_ascii=False, allow_nan=False, indent=2) + "\n")

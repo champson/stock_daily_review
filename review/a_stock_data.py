@@ -35,14 +35,20 @@ def normalize_package(row):
 
 
 class AStockData:
-    def __init__(self, settings):
+    def __init__(self, settings, *, package_cache_directory=None):
         self.settings = settings
         self.cache = {}
+        self.package_cache_directory = package_cache_directory
 
     def package(self, day):
         key = ("package", day)
         if key not in self.cache:
-            self.cache[key] = records(api.tdx_daily_package(day))
+            load = lambda: records(api.tdx_daily_package(day))
+            if self.package_cache_directory is None:
+                self.cache[key] = load()
+            else:
+                from .package_cache import historical_package
+                self.cache[key] = historical_package(self.package_cache_directory, day, REVISION, load)
         return self.cache[key]
 
     @staticmethod

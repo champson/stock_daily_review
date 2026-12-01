@@ -218,20 +218,21 @@ class SepaMarketTests(unittest.TestCase):
                 self.assertEqual(result["input_count"], 2)
                 self.assertEqual(packets.call_count, 4)
                 self.assertFalse(result["market_universe"]["vetted"])
-                adjustments.assert_not_called()
+                adjustments.assert_called_once()
 
     def test_failed_packet_or_events_never_produces_empty_success(self):
         def changes(packages): packages[ANCHORS["126d"]] = OSError("archive unavailable")
         result, _, _, adjustments = self.collect(changes=changes)
         self.assertEqual(result["status"], "unavailable")
         self.assertEqual(result["rows"], [])
-        adjustments.assert_not_called()
+        adjustments.assert_called_once()
         adapter = OfflineAdapter()
         with patch.object(adapter, "calendar_month", side_effect=month_fixture), \
-                patch.object(adapter, "package", side_effect=lambda stamp: [raw(stamp, "sh600001")]), \
+                patch.object(adapter, "package", side_effect=lambda stamp: [raw(stamp, "sh600001")]) as packets, \
                 patch("review.sepa.market.official_events", side_effect=ValueError("bad gbbq")) as events:
             result = collect_market_returns(adapter, AS_OF)
         events.assert_called_once()
+        packets.assert_called_once_with(AS_OF)
         self.assertEqual(result["status"], "unavailable")
         self.assertTrue(any("未假设复权因子为1" in n for n in result["observations"]))
 
