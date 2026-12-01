@@ -1,0 +1,54 @@
+# Wind 缺失项补充
+
+Wind 使用用户已连接的 Wind Data MCP；没有新增 Wind HTTP 地址、密钥或定时任务。
+a-stock-data 和已验收通达信来源保持优先，Wind 仅补缺。2026-11-30 实测补齐
+11 只 ETF 单位净值及 8 个港股行业/主题价格指数；原有恒生科技数据保留。
+
+## 同一日报运行步骤
+
+1. 按 `CLOUD_RUN.txt` 运行 `review.daily`。休市或主命令失败时不发布，不使用旧输出。
+2. `python -m review.wind plan --report work/report.json --output work/wind/YYYY-MM-DD/requests.json`。
+3. 使用已连接 Wind Data 的 `market_search_tools` 核对 `fund_get_nav`、
+   `securities_get_profile`、`get_index_kline` 参数；按 requests.json **串行**执行
+   `market_call_tool`，每次间隔至少 1.3 秒。真实响应原样保存至同日私有 captures 目录，
+   文件名使用请求中的 `file`。格式如下：
+
+   ```json
+   {"tool_name":"请求的工具名","arguments":{},"captured_at":"带时区的实际获取时间","result":{"content":[],"isError":false}}
+   ```
+
+   `arguments` 必须是实际传入工具的完整参数，`result` 必须是实际工具响应，不能转录、
+   编造或先修改数值。工具错误也留存。429 可在稍后重试；失败不能视为成功空列表。
+   不猜测连接器 URL，不另行设置 Wind token。
+4. `python -m review.wind apply --report work/report.json --captures work/wind/YYYY-MM-DD/captures --output work/report.json`。
+   查看输出计数及私有 diagnostics.json。每项独立校验，失败保留原市场模块和 SEPA；
+   全部补齐失败也不丢失有效日报。未填项目继续显示缺失。
+5. 使用原 `review.publish` 隐藏 stdin 写入同一 `/api/reports` 并完整读回校验。
+   `/sepa` 仍读取这一日报，不运行第二个 SEPA 任务。
+
+## 接受的数据
+
+- ETF：精确证券代码、实际净值日等于报告日、人民币公布单位净值（元/份）；
+  不用累计/复权净值或 IOPV。折溢价仍为 `100*(收盘价/同日NAV-1)`。
+  返回旧净值日时保留缺失；不得用请求的 asOfDate 冒充实际日期。
+- 港股板块：`config/wind.json` 是通过真实 Wind 身份资料和原有官方指数资料核验的映射。
+  每次还要检查 profile 名称、代码、价格指数属性和港币字段。每日 `MATCH` 为收盘点位，
+  不导入含义/单位未验证的成交量字段。
+- 历史按完整港交所日历检查。Wind 偶有非交易日记录，按官方日历排除；
+  日线标签实测既有 `00:00+08:00` 也有 `00:00+00:00`，转换后须仍为同一香港日期。
+  旧缺口只能连同前缀整体弃用，接受的后缀必须逐交易日连续，至少 259 根，
+  使最近 10 日每一日都有 250 根预热。近期缺口、过期尾日或不足预热均拒绝。
+  沿用 `100*[LN(close)-EMA20(LN(close))]`，不改变公式。
+- 公共报告只存规范化数据、实际日期、单位、获取时间和原始捕获的 SHA256；
+  原始工具响应、诊断和请求清单仅在 gitignored `work/`。
+
+## 尚未验收的数据
+
+Wind 通用财务查询已返回中金所期权记录，但广泛查询恰为 100 条、没有完整性证明；
+成交量标注“股”，IV 未标明单位，明确询问到期日仍只返回“最后交易日期”。
+这些记录不用于补到期日、IV 或计算 PCR，也不替代现有官方完整合约行情。
+ETF 期权链、微盘股指数、同花顺正股等权仍需独立验证工具字段和身份；不使用近似指标替代。
+
+`python -m unittest discover -s tests/python -p test_wind.py -v` 覆盖过期净值、币种、
+身份、近期缺日、旧前缀裁剪、失败隔离、重复导入与 SEPA 不变；站点端独立复算 EMA
+并验证 Wind 来源和净值口径。发布包中不包含 `work/`。

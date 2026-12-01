@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "indices": {
+    "0.987024": {"wind_code": "987024.CNI", "profile_name": "国证港股通消费主题指数"},
+    "2.930792": {"wind_code": "930792.CSI", "profile_name": "中证香港银行投资指数(港币)"},
+    "0.987018": {"wind_code": "987018.CNI", "profile_name": "国证港股通创新药指数"},
+    "2.931024": {"wind_code": "931024.CSI", "profile_name": "中证港股通非银行金融主题指数(HKD)"},
+    "2.930709": {"wind_code": "930709.CSI", "profile_name": "中证香港证券投资主题指数"},
+    "2.931239": {"wind_code": "931239.CSI", "profile_name": "中证港股通汽车产业主题指数"},
+    "2.931637": {"wind_code": "931637.CSI", "profile_name": "中证港股通互联网指数"},
+    "2.931250": {"wind_code": "931250.CSI", "profile_name": "中证港股通创新药指数"}
+  }
+}
