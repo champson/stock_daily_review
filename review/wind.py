@@ -34,6 +34,16 @@ def nav_missing(row):
     return not positive(row.get("nav")) or row.get("nav_date") != row.get("date")
 
 
+def microcap_pending(report, identity):
+    source = report.get("market_data", {}).get("special_indices")
+    if source is None:
+        return False
+    rows = [r for r in source.get("rows", []) if r.get("matrix_key") == identity["matrix_key"]]
+    return not (source.get("date") == report["date"] and len(rows) == 1
+                and rows[0].get("symbol") == identity["wind_code"] and rows[0].get("provider") == "wind"
+                and rows[0].get("name") == identity["profile_name"] and rows[0].get("date") == report["date"])
+
+
 def plan(report):
     if report.get("skipped"):
         return []
@@ -44,7 +54,8 @@ def plan(report):
             raise WindError("nav_batch_limit")
         requests.append({"file": "etf-nav.json", "tool_name": "fund_get_nav",
                          "arguments": {"windCodes": codes, "asOfDate": report["date"], "includeFields": NAV_FIELDS}})
-    identities = json.loads(CONFIG.read_text())["indices"]
+    config = json.loads(CONFIG.read_text())
+    identities = config["indices"]
     for group in report.get("market_data", {}).get("sector_board", {}).get("groups", []):
         for row in group["rows"]:
             if group["key"] != "HK" or row["status"] != "unavailable" or row["secid"] not in identities or not group["dates"]:
@@ -57,6 +68,17 @@ def plan(report):
                 {"file": f"history-{code}.json", "tool_name": "get_index_kline",
                  "arguments": {"windcode": code, "begin_date": start, "end_date": end, "period": "10", "count": 0}},
             ])
+    identity = config["microcap"]
+    if microcap_pending(report, identity):
+        code = identity["wind_code"]
+        window = report.get("market_data", {}).get("calendar_basis", {}).get("bias25_dates", [])
+        start = min([f"{date.fromisoformat(report['date']).year - 1}-12-01", *window])
+        requests.extend([
+            {"file": f"profile-{code}.json", "tool_name": "securities_get_profile", "arguments": {"windCode": code}},
+            {"file": f"history-{code}.json", "tool_name": "get_index_kline", "arguments": {
+                "windcode": code, "begin_date": start,
+                "end_date": report["date"], "period": "10", "count": 0}},
+        ])
     return requests
 
 
@@ -120,17 +142,10 @@ def read_nav(path, day):
     return values, errors
 
 
-def read_index(root, identity, row, group):
-    code = identity["wind_code"]
-    pc, text, profile_hash = capture(root / f"profile-{code}.json", "securities_get_profile")
-    profile = json.loads(text)
-    fields = {item["name"]: item.get("value") for item in profile.get("items", [])}
-    if (pc["arguments"] != {"windCode": code} or profile.get("windCode") != code
-            or fields.get("指数名称") != identity["profile_name"] or fields.get("收益处理方式") != "价格指数"
-            or row["currency"] != "HKD" or row["code"] != code.split(".")[0]):
-        raise WindError("index_identity_or_price_basis_mismatch")
+def read_kline(root, code, end, turnover_unit):
+    """Daily index points only; turnover's reported currency is cross-checked."""
     c, text, digest = capture(root / f"history-{code}.json", "get_index_kline")
-    args, end = c["arguments"], group["dates"][0]
+    args = c["arguments"]
     start = args.get("begin_date", "")
     if (args.get("windcode") != code or args.get("end_date") != end
             or args.get("period", "10") != "10" or args.get("count", 0) != 0
@@ -140,7 +155,7 @@ def read_index(root, identity, row, group):
     data = payload.get("data", {})
     columns = [x["name"] for x in data.get("columns", [])]
     if (payload.get("error") or len(set(columns)) != len(columns) or not {"TIME", "MATCH"} <= set(columns)
-            or data.get("unit", {}).get("TURNOVER 单位：") != "港币" or not data.get("rows")):
+            or data.get("unit", {}).get("TURNOVER 单位：") != turnover_unit or not data.get("rows")):
         raise WindError("index_schema_or_currency_unverified")
     points, previous = {}, ""
     for raw in data["rows"]:
@@ -151,13 +166,28 @@ def read_index(root, identity, row, group):
         day = stamp.date().isoformat()
         close = float(item["MATCH"])
         # Wind encodes daily labels as midnight +08:00 or midnight UTC.
-        # Both must resolve to the same Hong Kong session date; never shift bars.
+        # Both must resolve to the same China/Hong Kong date; never shift bars.
         if (stamp.utcoffset() not in (timedelta(0), timedelta(hours=8))
                 or stamp.astimezone(ZoneInfo("Asia/Shanghai")).date().isoformat() != day
                 or stamp.time().isoformat() != "00:00:00"
                 or not start <= day <= end or day <= previous or not positive(close)):
             raise WindError("index_date_or_price_invalid")
         previous, points[day] = day, close
+    if previous != end:
+        raise WindError("index_report_date_missing")
+    return points, c, digest
+
+
+def read_index(root, identity, row, group):
+    code, end = identity["wind_code"], group["dates"][0]
+    pc, text, profile_hash = capture(root / f"profile-{code}.json", "securities_get_profile")
+    profile = json.loads(text)
+    fields = {item["name"]: item.get("value") for item in profile.get("items", [])}
+    if (pc["arguments"] != {"windCode": code} or profile.get("windCode") != code
+            or fields.get("指数名称") != identity["profile_name"] or fields.get("收益处理方式") != "价格指数"
+            or row["currency"] != "HKD" or row["code"] != code.split(".")[0]):
+        raise WindError("index_identity_or_price_basis_mismatch")
+    points, c, digest = read_kline(root, code, end, "港币")
     # Independently verify the report's calendar before computing an EMA.
     sessions = group["history_dates"]
     if not sessions or sessions != sorted(set(sessions)) or sessions[-1] != end:
@@ -188,11 +218,38 @@ def read_index(root, identity, row, group):
                 history_start=history[0]["date"], data_date=end, unit="点")}
 
 
+def read_microcap(root, identity, report):
+    code, end = identity["wind_code"], report["date"]
+    pc, text, profile_hash = capture(root / f"profile-{code}.json", "securities_get_profile")
+    profile = json.loads(text)
+    fields = {item["name"]: item.get("value") for item in profile.get("items", [])}
+    if (pc["arguments"] != {"windCode": code} or profile.get("windCode") != code
+            or fields.get("指数名称") != identity["profile_name"]
+            or fields.get("收益处理方式") != identity["return_type"]
+            or fields.get("加权方式") != "等权重" or fields.get("发布机构") != "万得信息技术股份有限公司"):
+        raise WindError("microcap_identity_or_return_type_mismatch")
+    points, c, digest = read_kline(root, code, end, "元")
+    basis = report.get("market_data", {}).get("calendar_basis", {})
+    window = basis.get("bias25_dates", []) if basis.get("date") == end else []
+    # Missing anchors remain missing cells; never substitute a nearby date.
+    previous = window[-2] if (len(window) == 25 and window == sorted(set(window)) and window[-1] == end) else None
+    history = [{"date": d, "close": value} for d, value in points.items()]
+    return {"matrix_key": identity["matrix_key"], "symbol": code, "name": identity["profile_name"],
+            "date": end, "close": points[end], "previous_close": points.get(previous),
+            "previous_close_date": previous, "provider": "wind", "currency": "CNY", "unit": "点",
+            "price_type": "total_return", "price_basis": identity["price_basis"], "history": history,
+            "identity_url": identity["identity_url"],
+            "observations": ["400只成份，每日调仓等权；周期收益按官方日历精确锚点计算，BIAS25使用同一指数最近25个交易日收盘点位。"],
+            "provenance": provenance(c, digest, identity["profile_name"], wind_code=code,
+                profile_sha256=profile_hash, currency="CNY", price_type="total_return", unit="点",
+                history_start=history[0]["date"], data_date=end)}
+
+
 def apply(report, root):
     result = deepcopy(report)
     if report.get("skipped"):
         return result, {"skipped": True}
-    root, diagnostics, nav_count, index_count = Path(root), [], 0, 0
+    root, diagnostics, nav_count, index_count, special_count = Path(root), [], 0, 0, 0
     section = result["sections"]["etfs"]
     if any(nav_missing(r) for r in section["rows"]):
         try:
@@ -229,11 +286,28 @@ def apply(report, root):
                 group["observations"].append(f"Wind MCP 补齐 {count} 个指数；使用港元价格指数及连续交易日历史，每个展示日预热至少250根日线。")
             index_count += count
         board["status"] = "available" if all(g["status"] == "available" for g in board["groups"]) else "partial" if any(g["sample_size"] for g in board["groups"]) else "unavailable"
-    if nav_count or index_count:
+    identity = json.loads(CONFIG.read_text())["microcap"]
+    if microcap_pending(result, identity):
+        source = result["market_data"]["special_indices"]
+        try:
+            row = read_microcap(root, identity, result)
+            source["rows"] = [r for r in source["rows"] if r["matrix_key"] != identity["matrix_key"]] + [row]
+            source["sample_size"] = len(source["rows"])
+            source["status"] = "available" if source["sample_size"] == 3 else "partial"
+            source["errors"] = [e for e in source.get("errors", []) if e["matrix_key"] != identity["matrix_key"]]
+            source["provenance"].append(dict(row["provenance"], dataset="special_indices"))
+            special_count = 1
+        except (ValueError, KeyError, TypeError, AttributeError, IndexError, OverflowError, OSError) as exc:
+            diagnostics.append({"item": identity["matrix_key"], "reason": str(exc) if isinstance(exc, WindError) else type(exc).__name__})
+            source["errors"] = [e for e in source.get("errors", []) if e["matrix_key"] != identity["matrix_key"]] + [{
+                "matrix_key": identity["matrix_key"], "category": "source_failed",
+                "message": "万得微盘股日频等权指数尚未取得通过身份、口径及报告日校验的Wind日线。"}]
+    if nav_count or index_count or special_count:
         result["generated_at"] = datetime.now(ZoneInfo("Asia/Shanghai")).isoformat()
         result["source_priority"] = list(dict.fromkeys(result.get("source_priority", [result["source"]]) + ["Wind MCP（缺失项补充）"]))
     # No raw responses, local paths or provider exception text enter the report.
     return result, {"date": report["date"], "etf_nav_filled": nav_count, "hk_indices_filled": index_count,
+                    "special_indices_filled": special_count,
                     "issues": diagnostics, "sepa_unchanged": result.get("sepa") == report.get("sepa")}
 
 

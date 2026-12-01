@@ -1,5 +1,6 @@
 import {validateSectorBoard} from './sector-board-validation.mjs';
 import {validateWindNav} from './wind-nav-validation.mjs';
+import {validateWindSpecialIndex} from './wind-special-validation.mjs';
 import {validateSepa} from './sepa-validation.mjs';
 export const kinds = ['indices','stocks','etfs','futures','options'];
 export function validDate(value: unknown): value is string {
@@ -54,6 +55,7 @@ function validateSpecialIndices(value: any, report: any): void {
     }
     const last=row.history[row.history.length-1];
     if(last.date!==report.date || Math.abs(last.close-row.close)>Math.max(1,Math.abs(row.close))*1e-10)throw new Error('特色指数历史末日或末价不匹配');
+    validateWindSpecialIndex(row,report.date,report.market_data?.calendar_basis);
   }
   for(const error of value.errors||[]) {
     if(!error || !allowed.has(error.matrix_key) || typeof error.message!=='string' || !error.message || error.category!=='source_failed')throw new Error('特色指数失败说明格式无效');

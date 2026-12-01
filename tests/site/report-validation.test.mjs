@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {kinds, validDate, validateReport} from '../../app/lib/report-validation.ts';
+import windConfig from '../../config/wind.json' with {type:'json'};
 
 // 仅在测试内使用，绝不发布到报告存档。
 function fixture() {
@@ -122,6 +123,19 @@ function specialFixture() {
     date:r.date,close:110,previous_close:100,history:[{date:'2025-12-31',close:90},{date:r.date,close:110}],
   }]}};return r;
 }
+
+test('Wind microcap requires the selected daily total-return identity and exact previous session',()=>{
+  const r=specialFixture(),id=windConfig.microcap,row=r.market_data.special_indices.rows[0];
+  const dates=Array.from({length:25},(_,i)=>new Date(Date.parse(r.date)-(24-i)*86400000).toISOString().slice(0,10));
+  r.market_data.calendar_basis={date:r.date,anchors:{year:'2025-12-31',month:'2026-09-30',week:'2026-10-09'},bias25_dates:dates,observations:[],provenance:[]};
+  row.history=[{date:'2025-12-31',close:90},...dates.map(date=>({date,close:date===r.date?110:100}))];
+  Object.assign(row,{matrix_key:id.matrix_key,symbol:id.wind_code,name:id.profile_name,provider:'wind',currency:'CNY',unit:'点',price_type:'total_return',price_basis:id.price_basis,identity_url:id.identity_url,previous_close_date:dates[23],provenance:{provider:'wind',source_name:id.profile_name,wind_code:id.wind_code,source_url:'https://www.wind.com.cn/',tool_name:'get_index_kline',transport:'connected_mcp',data_date:r.date,history_start:'2025-12-31',currency:'CNY',unit:'点',price_type:'total_return',fetched_at:'2026-10-13T12:00:00+08:00',capture_sha256:'a'.repeat(64),profile_sha256:'b'.repeat(64)}});
+  validateReport(r);
+  for(const patch of [{symbol:'868008.WI'},{price_type:'price_index'},{previous_close_date:dates[22]},{previous_close:99},{name:'万得微盘股指数'}]){
+    const bad=structuredClone(r);Object.assign(bad.market_data.special_indices.rows[0],patch);assert.throws(()=>validateReport(bad),/Wind特色/);
+  }
+  const missing=structuredClone(r),m=missing.market_data.special_indices.rows[0];m.history.splice(-2,1);m.previous_close=null;validateReport(missing);
+});
 test('validates explicit special index series and dated source failures without requiring them in old reports',()=>{
   validateReport(specialFixture());
   const failed=fixture();failed.market_data={special_indices:{date:failed.date,status:'unavailable',sample_size:0,rows:[],observations:[],provenance:[],

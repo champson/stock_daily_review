@@ -275,7 +275,7 @@ export function buildMarketMatrix(report: any) {
     rows.push(row);
   }
   for (const [key,label] of [
-    ['special_microcap','微盘股指数'], ['special_ths_underlying','同花顺正股等权'],
+    ['special_microcap','万得微盘股日频等权指数'], ['special_ths_underlying','同花顺正股等权'],
     ['special_convertible_equal_weight','可转债等权'],
   ]) {
     const row = baseRow(key,label,'percentage',true), source = report.market_data?.special_indices;
@@ -306,7 +306,7 @@ export function buildMarketMatrix(report: any) {
           row.bias25 = computedBias.value; row.reasons.bias25 = computedBias.reason;
           row.notes.push('指数序列 '+quote.symbol+'；来源 '+quote.provider+'，不以个股或转债样本平均涨幅代替。');
           if (typeof quote.price_basis === 'string') row.notes.push(quote.price_basis);
-          row.notes.push(...observations(source.observations));
+          row.notes.push(...observations(quote.observations ?? source.observations));
           rows.push(row); continue;
         }
       }

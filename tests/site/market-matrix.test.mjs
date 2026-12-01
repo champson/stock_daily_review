@@ -316,6 +316,17 @@ test('explicit dated special index series calculate returns and keep the actual 
   assert.equal(get(matrix,'bond_mean').values.day,20,'published index is not replaced by sample average');
   assert.equal(JSON.stringify(input),before);
 });
+test('selected Wind daily microcap uses its own points and keeps total-return notes separate',()=>{
+  const r=withSpecialSeries(report()),source=r.market_data.special_indices;
+  const micro={...structuredClone(source.rows[0]),matrix_key:'special_microcap',symbol:'8841431.WI',name:'万得微盘股日频等权指数',provider:'wind',price_basis:'全收益指数，日频等权',observations:['微盘指数口径']};
+  source.rows.push(micro);source.sample_size=2;source.observations=['集思录转债指数口径'];
+  const row=get(buildMarketMatrix(r),'special_microcap');
+  assert.equal(row.label,micro.name);near(row.values.year,51.25);near(row.values.day,21);
+  assert.ok(row.notes.includes(micro.price_basis));assert.ok(row.notes.includes('微盘指数口径'));
+  assert.ok(!row.notes.includes('集思录转债指数口径'));
+  micro.history=micro.history.filter(h=>h.date!==r.market_data.calendar_basis.anchors.year);
+  const partial=get(buildMarketMatrix(r),'special_microcap');assert.equal(partial.values.year,null);near(partial.values.day,21);
+});
 test('special index failures stay specific and stale or duplicate series cannot supply values',()=>{
   const failed=withCalendar(report());
   failed.market_data.special_indices={date:day,status:'unavailable',sample_size:0,rows:[],observations:[],provenance:[],
