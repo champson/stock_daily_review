@@ -43,7 +43,7 @@ node tests/site/report-validation.test.mjs
 
 `config/review.json` 的 `source_order` 为 a_stock_data → tongdaxin_mcp。主源按模块失败时才调用有经过验证映射的备选；健康模块保留。主源健康时不初始化通达信 MCP，也不要求其 Key。
 
-Wind MCP 在同一日报发布前补齐缺失项：已验收同日 ETF 单位净值及 8 个港股板块价格指数历史，保留主源和 SEPA。使用 `review.wind plan/apply` 及已连接的 Wind Data 工具，原始响应仅保存在私有 `work/`；详见 [Wind 接入和运行步骤](docs/wind.md)。
+Wind MCP 在同一日报发布前补齐缺失项：已验收同日 ETF 单位净值、8 个港股板块价格指数历史，以及万得微盘股日频等权指数 `8841431.WI`（全收益），保留主源和 SEPA。使用 `review.wind plan/apply` 及已连接的 Wind Data 工具，原始响应仅保存在私有 `work/`；详见 [Wind 接入和运行步骤](docs/wind.md)。
 
 通达信 MCP URL 为用户确认的 `https://mcp.tdx.com.cn:3001/mcp`，仍只接受官方 `tdx.com.cn` HTTPS 域名。初始化和 tools/list 成功，唯一工具是 `tdx_wenda_quotes`，Schema 快照在 `config/mcp-discovery.json`；实际调用返回 MISSING_API_KEY。用户将配置 Cloud Secrets `TDX_MCP_TOKEN`；官方认证请求头和真实工具映射仍待确认，不猜测 Bearer 或工具名。获取 Key 参考 [官方说明](https://help.tdx.com.cn/tdxclaw/docs/markdown/tdxclaw-api-key-data.html)。
 

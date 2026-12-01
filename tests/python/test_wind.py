@@ -7,7 +7,7 @@ from copy import deepcopy
 from datetime import date, timedelta
 from pathlib import Path
 
-from review.wind import apply, plan, read_nav, read_index, main, WindError, NAV_FIELDS, NAV_HEADER
+from review.wind import apply, plan, read_nav, read_index, read_microcap, main, WindError, NAV_FIELDS, NAV_HEADER, CONFIG
 from review.sector_board import hk_calendar
 
 DAY = '2026-11-30'
@@ -89,6 +89,73 @@ class WindTests(unittest.TestCase):
         change(payload)
         capture['result']['content'][0]['text'] = json.dumps(payload)
         path.write_text(json.dumps(capture))
+
+    def micro_fixture(self):
+        # Synthetic prices and calendar fixture, never a production capture.
+        _, group = index(self.root)
+        identity = json.loads(CONFIG.read_text())['microcap']
+        code = identity['wind_code']
+        save(self.root, f'profile-{code}.json', 'securities_get_profile', {'windCode': code},
+             {'windCode': code, 'items': [{'name': '指数名称', 'value': identity['profile_name']},
+              {'name': '收益处理方式', 'value': '全收益指数'}, {'name': '加权方式', 'value': '等权重'},
+              {'name': '发布机构', 'value': '万得信息技术股份有限公司'}]})
+        old = json.loads((self.root/f'history-{CODE}.json').read_text())
+        data = json.loads(old['result']['content'][0]['text'])
+        data['data']['unit'] = {'TURNOVER 单位：': '元'}
+        args = dict(old['arguments'], windcode=code)
+        save(self.root, f'history-{code}.json', 'get_index_kline', args, data)
+        report = {'date': DAY, 'source': 'a-stock-data', 'provenance': [],
+            'sections': {'etfs': {'rows': [], 'observations': []}}, 'sepa': {'date': DAY, 'status': 'available'},
+            'market_data': {'calendar_basis': {'date': DAY, 'bias25_dates': group['history_dates'][-25:]},
+                'special_indices': {'date': DAY, 'status': 'unavailable', 'sample_size': 0,
+                                    'rows': [], 'observations': [], 'provenance': [], 'errors': []}}}
+        return identity, report
+
+    def test_microcap_uses_daily_equal_weight_total_return_and_is_idempotent(self):
+        identity, report = self.micro_fixture()
+        before = deepcopy(report)
+        requests = plan(report)
+        self.assertEqual([r['tool_name'] for r in requests], ['securities_get_profile', 'get_index_kline'])
+        self.assertEqual(requests[1]['arguments']['windcode'], '8841431.WI')
+        result, summary = apply(report, self.root)
+        row = result['market_data']['special_indices']['rows'][0]
+        self.assertEqual(row['name'], identity['profile_name'])
+        self.assertEqual(row['price_type'], 'total_return')
+        self.assertEqual(row['previous_close'], row['history'][-2]['close'])
+        self.assertEqual(summary['special_indices_filled'], 1)
+        self.assertEqual(report, before)
+        self.assertEqual(result['sepa'], before['sepa'])
+        self.assertEqual(plan(result), [])
+        self.assertEqual(apply(result, self.root)[0], result)
+
+    def test_microcap_january_request_also_covers_full_bias25_window(self):
+        _, report = self.micro_fixture()
+        report['date'] = '2027-01-05'
+        report['market_data']['calendar_basis']['bias25_dates'] = ['2026-11-26', '2027-01-05']
+        self.assertEqual(plan(report)[1]['arguments']['begin_date'], '2026-11-26')
+
+    def test_microcap_rejects_other_index_price_version_and_stale_tail(self):
+        for mutation in [lambda p: p.update(windCode='868008.WI'),
+                         lambda p: p['items'][1].update(value='价格指数')]:
+            identity, report = self.micro_fixture()
+            self.mutate('profile-8841431.WI.json', mutation)
+            with self.assertRaises(WindError):
+                read_microcap(self.root, identity, report)
+            result, summary = apply(report, self.root)
+            self.assertEqual(result['market_data']['special_indices']['rows'], [])
+            self.assertEqual(result['sepa'], report['sepa'])
+            self.assertTrue(summary['issues'])
+        identity, report = self.micro_fixture()
+        self.mutate('history-8841431.WI.json', lambda p: p['data']['rows'].pop())
+        with self.assertRaises(WindError):
+            read_microcap(self.root, identity, report)
+
+    def test_microcap_missing_exact_previous_session_is_not_replaced_by_nearby_day(self):
+        identity, report = self.micro_fixture()
+        self.mutate('history-8841431.WI.json', lambda p: p['data']['rows'].pop(-2))
+        row = read_microcap(self.root, identity, report)
+        self.assertIsNone(row['previous_close'])
+        self.assertEqual(row['previous_close_date'], report['market_data']['calendar_basis']['bias25_dates'][-2])
 
     def test_hk_identity_currency_stale_tail_and_recent_gaps_rejected(self):
         for mutation in [lambda p: p['data']['rows'].pop(),

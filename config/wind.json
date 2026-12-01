@@ -1,5 +1,14 @@
 {
   "version": 1,
+  "microcap": {
+    "matrix_key": "special_microcap",
+    "wind_code": "8841431.WI",
+    "profile_name": "万得微盘股日频等权指数",
+    "return_type": "全收益指数",
+    "currency": "CNY",
+    "price_basis": "万得发布的全收益指数点位（Wind标注）；每日调仓等权，人民币口径，单位：点。",
+    "identity_url": "https://www.windindices.com/indices/zh/IndexF9/1a073179a3f0bebf923a0259cee963e4"
+  },
   "indices": {
     "0.987024": {"wind_code": "987024.CNI", "profile_name": "国证港股通消费主题指数"},
     "2.930792": {"wind_code": "930792.CSI", "profile_name": "中证香港银行投资指数(港币)"},
