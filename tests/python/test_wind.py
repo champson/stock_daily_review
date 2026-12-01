@@ -1,11 +1,13 @@
 import json
 import tempfile
 import unittest
+import contextlib
+import io
 from copy import deepcopy
 from datetime import date, timedelta
 from pathlib import Path
 
-from review.wind import apply, plan, read_nav, read_index, WindError, NAV_FIELDS, NAV_HEADER
+from review.wind import apply, plan, read_nav, read_index, main, WindError, NAV_FIELDS, NAV_HEADER
 from review.sector_board import hk_calendar
 
 DAY = '2026-11-30'
@@ -67,6 +69,18 @@ class WindTests(unittest.TestCase):
             nav(self.root, **kwargs)
             with self.assertRaises(WindError):
                 read_nav(self.root/'etf-nav.json', DAY)
+
+    def test_cli_without_any_capture_keeps_report_and_records_failure(self):
+        report = {'date': DAY, 'source': 'a-stock-data', 'provenance': [],
+                  'sections': {'etfs': {'rows': [{'symbol': 'sh510050', 'date': DAY, 'close': 2.1}], 'observations': []}},
+                  'sepa': {'date': DAY, 'status': 'available'}}
+        source = self.root/'report.json'
+        source.write_text(json.dumps(report))
+        captures = self.root/'not-created-by-tool'
+        with contextlib.redirect_stdout(io.StringIO()):
+            main(['apply', '--report', str(source), '--captures', str(captures), '--output', str(source)])
+        self.assertEqual(json.loads(source.read_text()), report)
+        self.assertEqual(json.loads((captures/'diagnostics.json').read_text())['issues'][0]['reason'], 'FileNotFoundError')
 
     def mutate(self, filename, change):
         path = self.root/filename
