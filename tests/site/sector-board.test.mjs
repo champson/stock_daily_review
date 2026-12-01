@@ -27,3 +27,14 @@ test('HK history must cover every independently recorded market session, includi
  assert.throws(()=>validateSectorBoard(b,b.date),/板块/);
  r.history.splice(5,0,original);g.history_dates.reverse();assert.throws(()=>validateSectorBoard(b,b.date),/板块/);
 });
+
+test('Wind requires verified identity, currency, capture provenance and the same EMA/calendar checks',()=>{
+ const b=fixture(),g=b.groups[0],r=g.rows[0];g.key='HK';r.currency='HKD';g.history_dates=r.history.map(h=>h.date);
+ Object.assign(r,{code:'987024',secid:'0.987024',issuer:'CNI'});
+ r.provenance={provider:'wind',source_url:'https://www.wind.com.cn/',source_name:'国证港股通消费主题指数',fetched_at:'2026-11-19T08:00:00Z',tool_name:'get_index_kline',transport:'connected_mcp',wind_code:'987024.CNI',currency:'HKD',price_type:'price_index',unit:'点',data_date:r.date,history_start:r.history[0].date,capture_sha256:'a'.repeat(64),profile_sha256:'b'.repeat(64)};
+ validateSectorBoard(b,b.date);
+ for(const patch of [{wind_code:'98702401.CNI'},{currency:'CNY'},{price_type:'total_return'},{tool_name:'get_financial_data'},{capture_sha256:''},{data_date:'2026-11-17'},{source_url:'https://unverified.example/'}]){
+  const bad=structuredClone(b);Object.assign(bad.groups[0].rows[0].provenance,patch);assert.throws(()=>validateSectorBoard(bad,b.date),/板块/);
+ }
+ r.history.splice(50,1);assert.throws(()=>validateSectorBoard(b,b.date),/板块/);
+});

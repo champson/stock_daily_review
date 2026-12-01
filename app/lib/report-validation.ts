@@ -1,4 +1,5 @@
 import {validateSectorBoard} from './sector-board-validation.mjs';
+import {validateWindNav} from './wind-nav-validation.mjs';
 import {validateSepa} from './sepa-validation.mjs';
 export const kinds = ['indices','stocks','etfs','futures','options'];
 export function validDate(value: unknown): value is string {
@@ -71,6 +72,7 @@ export function validateReport(value: any): void {
     for (const row of s.rows) {
       if(row.date!==value.date || typeof row.symbol!=='string' || !row.symbol || symbols.has(row.symbol) || typeof row.close!=='number' || row.close<0 || (kind!=='options'&&row.close===0)) throw new Error('行情日期或代码无效');
       symbols.add(row.symbol);
+      if(kind==='etfs')validateWindNav(row,value.date);
       if(kind==='options' && !['call','put'].includes(row.option_type))throw new Error('期权类型无效');
     }
     samples+=s.rows.length;

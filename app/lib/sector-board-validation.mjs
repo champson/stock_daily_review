@@ -1,9 +1,25 @@
+import windConfig from '../../config/wind.json' with {type: 'json'};
 const method = 'ln-close-minus-ema20-ln-close-v1';
 function day(v) { return typeof v === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v) && Number.isFinite(Date.parse(v)) && new Date(v).toISOString().slice(0, 10) === v; }
 function text(v) { return typeof v === 'string' && v.length > 0; }
 function positive(v) { return typeof v === 'number' && Number.isFinite(v) && v > 0; }
 function near(a, b) { return typeof a === 'number' && Number.isFinite(a) && Math.abs(a - b) < 1e-7; }
 function fail() { throw new Error('板块EMA观察格式、日期或计算值无效'); }
+function validProvenance(r, group) {
+    const p=r.provenance;
+    if(!p || !text(p.source_name) || !Number.isFinite(Date.parse(p.fetched_at)))return false;
+    if(p.provider==='wind') {
+        const identity=windConfig.indices[r.secid];
+        return group.key==='HK' && identity && p.wind_code===identity.wind_code && r.code===p.wind_code.split('.')[0]
+            && p.source_name===identity.profile_name && p.source_url==='https://www.wind.com.cn/'
+            && p.tool_name==='get_index_kline' && p.transport==='connected_mcp'
+            && p.currency==='HKD' && p.price_type==='price_index' && p.unit==='点'
+            && p.data_date===r.date && p.history_start===r.history[0]?.date
+            && /^[a-f0-9]{64}$/.test(p.capture_sha256) && /^[a-f0-9]{64}$/.test(p.profile_sha256);
+    }
+    const origin={eastmoney:'https://push2his.eastmoney.com/',csindex:'https://www.csindex.com.cn/',cnindex:'https://hq.cnindex.com.cn/'}[p.provider];
+    return Boolean(origin && p.source_url?.startsWith(origin));
+}
 export function validateSectorBoard(board, reportDate) {
     if (!board || board.version !== 1 || board.date !== reportDate || board.method !== method || board.period !== 20 || board.minimum_history !== 250 || board.formula_url !== 'https://xueqiu.com/3559889031/354857867' || !['available', 'partial', 'unavailable'].includes(board.status) || !Array.isArray(board.groups) || board.groups.length > 2 || !Array.isArray(board.observations) || !Array.isArray(board.provenance))
         fail();
@@ -28,7 +44,7 @@ export function validateSectorBoard(board, reportDate) {
                     fail();
                 continue;
             }
-            if (r.status !== 'available' || g.dates.length !== 10 || r.reason !== null || r.history.length < 259 || r.history.length > 640 || !positive(r.close) || !r.provenance || !['eastmoney','csindex','cnindex'].includes(r.provenance.provider) || !text(r.provenance.source_name) || !r.provenance.source_url?.startsWith({eastmoney:'https://push2his.eastmoney.com/',csindex:'https://www.csindex.com.cn/',cnindex:'https://hq.cnindex.com.cn/'}[r.provenance.provider]) || !Number.isFinite(Date.parse(r.provenance.fetched_at)))
+            if (r.status !== 'available' || g.dates.length !== 10 || r.reason !== null || r.history.length < 259 || r.history.length > 640 || !positive(r.close) || !validProvenance(r,g))
                 fail();
             let previous = '', ema;
             const values = new Map(), prices = new Map();
