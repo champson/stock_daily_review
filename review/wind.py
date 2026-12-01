@@ -257,6 +257,7 @@ def main(argv=None):
     temp.write_text(json.dumps(result, ensure_ascii=False, allow_nan=False, indent=2) + "\n")
     temp.replace(args.output)
     if args.action == "apply":
+        args.captures.mkdir(parents=True, exist_ok=True)
         (args.captures / "diagnostics.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n")
     print(json.dumps(summary, ensure_ascii=False))
 
