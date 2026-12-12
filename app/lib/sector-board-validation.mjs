@@ -10,10 +10,10 @@ function validProvenance(r, group) {
     if(!p || !text(p.source_name) || !Number.isFinite(Date.parse(p.fetched_at)))return false;
     if(p.provider==='wind') {
         const identity=windConfig.indices[r.secid];
-        return group.key==='HK' && identity && p.wind_code===identity.wind_code && r.code===p.wind_code.split('.')[0]
+        return identity && group.key===identity.group && p.wind_code===identity.wind_code && r.code===p.wind_code.split('.')[0]
             && p.source_name===identity.profile_name && p.source_url==='https://www.wind.com.cn/'
             && p.tool_name==='get_index_kline' && p.transport==='connected_mcp'
-            && p.currency==='HKD' && p.price_type==='price_index' && p.unit==='点'
+            && p.currency===r.currency && p.price_type==='price_index' && p.unit==='点'
             && p.data_date===r.date && p.history_start===r.history[0]?.date
             && /^[a-f0-9]{64}$/.test(p.capture_sha256) && /^[a-f0-9]{64}$/.test(p.profile_sha256);
     }
@@ -21,7 +21,7 @@ function validProvenance(r, group) {
     return Boolean(origin && p.source_url?.startsWith(origin));
 }
 export function validateSectorBoard(board, reportDate) {
-    if (!board || board.version !== 1 || board.date !== reportDate || board.method !== method || board.period !== 20 || board.minimum_history !== 250 || board.formula_url !== 'https://xueqiu.com/3559889031/354857867' || !['available', 'partial', 'unavailable'].includes(board.status) || !Array.isArray(board.groups) || board.groups.length > 2 || !Array.isArray(board.observations) || !Array.isArray(board.provenance))
+    if (!board || ![1,2].includes(board.version) || board.date !== reportDate || board.method !== method || board.period !== 20 || board.minimum_history !== 250 || board.formula_url !== 'https://xueqiu.com/3559889031/354857867' || !['available', 'partial', 'unavailable'].includes(board.status) || !Array.isArray(board.groups) || board.groups.length > 2 || !Array.isArray(board.observations) || !Array.isArray(board.provenance))
         fail();
     const groups = new Set(), securities = new Set();
     let valid = 0;
@@ -33,7 +33,12 @@ export function validateSectorBoard(board, reportDate) {
             fail();
         if (g.dates.length && Date.parse(reportDate) - Date.parse(g.dates[0]) > 20 * 86400000)
             fail();
-        if (g.key==='HK' && (!Array.isArray(g.history_dates) || g.history_dates.some((d,i)=>!day(d)||d>reportDate||(i>0&&d<=g.history_dates[i-1])))) fail();
+        // Version 1 mainland archives have no calendar proof. New rows must match
+        // a complete trading-session suffix, including the entire EMA warmup.
+        const sessions = g.history_dates === undefined ? [] : g.history_dates;
+        if (!Array.isArray(sessions) || sessions.some((d,i)=>!day(d)||d>reportDate||(i>0&&d<=sessions[i-1]))) fail();
+        if (sessions.length && (g.dates.length !== 10 || g.dates.some((d,i)=>d!==sessions[sessions.length-1-i]))) fail();
+        if (board.version===2 && g.key==='CN' && g.dates.length && g.dates[0]!==reportDate) fail();
         let count = 0;
         for (const r of g.rows) {
             if (!r || !['name', 'official_name', 'code', 'issuer', 'currency', 'identity_url', 'secid', 'price_basis'].every(k => text(r[k])) || !['CNY', 'HKD'].includes(r.currency) || r.currency !== (g.key === 'CN' ? 'CNY' : 'HKD') || !r.identity_url.startsWith('https://') || securities.has(r.secid) || r.date !== (g.dates[0] || null) || !Array.isArray(r.history) || !Array.isArray(r.values) || typeof r.supplemental !== 'boolean')
@@ -59,8 +64,8 @@ export function validateSectorBoard(board, reportDate) {
                 if (i >= 249)
                     values.set(h.date, 100 * (log - ema));
             }
-            if(g.key==='HK') {
-                const expected=g.history_dates.filter(d=>d>=r.history[0].date);
+            if(board.version===2 || g.key==='HK' || sessions.length || r.provenance.provider==='wind') {
+                const expected=sessions.filter(d=>d>=r.history[0].date);
                 if(expected.length!==r.history.length||r.history.some((h,i)=>h.date!==expected[i]))fail();
             }
             if (previous !== r.date || !near(r.close, prices.get(r.date)) || !prices.has(g.previous_date) || !near(r.change_pct, (r.close / prices.get(g.previous_date) - 1) * 100) || r.values.length !== 10)

@@ -6,5 +6,6 @@ test('Wind unit NAV must be same-date CNY and agree with the displayed premium',
  validateWindNav(row,row.date);
  for(const patch of [{nav_date:'2026-11-27'},{nav_currency:'USD'},{nav:0},{nav_basis:'IOPV'},{premium_pct:6},{symbol:'sz159919'}])assert.throws(()=>validateWindNav({...row,...patch},row.date),/Wind/);
  assert.throws(()=>validateWindNav({...row,nav_provenance:{...row.nav_provenance,capture_sha256:''}},row.date),/Wind/);
+ assert.throws(()=>validateWindNav({...row,nav_provenance:{...row.nav_provenance,source_name:'   '}},row.date),/Wind/);
  validateWindNav({symbol:'sh510050'},row.date);
 });

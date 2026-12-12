@@ -1,5 +1,6 @@
 import {env} from 'cloudflare:workers';
-import {readReport,writeReport,validDate} from '../../lib/reports';
+import {parseReportBody, ReportTooLarge} from '../../lib/report-body';
+import {readReport,writeReport,validDate,ReportConflict} from '../../lib/reports';
 import {authorizeReportWrite} from '../../lib/write-auth';
 import {buildMarketMatrix} from '../../lib/market-matrix';
 export const dynamic = 'force-dynamic';
@@ -15,8 +16,13 @@ export async function POST(request:Request) {
   if(denied)return denied;
   if(request.headers.get('origin') && request.headers.get('origin')!==new URL(request.url).origin)return Response.json({error:'拒绝跨站写入'},{status:403});
   if(!request.headers.get('content-type')?.includes('application/json'))return Response.json({error:'需要 JSON 请求'},{status:415});
-  const text=await request.text();
-  // The combined report also contains the SEPA candidates' compact chart bars.
-  if(text.length>8_000_000)return Response.json({error:'报告超过大小限制'},{status:413});
-  try {const saved=await writeReport(JSON.parse(text));return Response.json({saved});}catch{return Response.json({error:'报告校验或写入失败'},{status:400})}
+  try {
+    const report = await parseReportBody(request);
+    const saved = await writeReport(report, request.headers.get('X-Review-Base'));
+    return Response.json({saved});
+  } catch (error) {
+    if (error instanceof ReportTooLarge) return Response.json({error:'报告超过大小限制'}, {status:413});
+    if (error instanceof ReportConflict) return Response.json({error:'同日报告有新版本或有效数据减少，请重新核对'}, {status:409});
+    return Response.json({error:'报告校验或写入失败'}, {status:400});
+  }
 }

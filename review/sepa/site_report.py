@@ -6,11 +6,10 @@ candidate responses, private paths and the event replay log stay in the archive.
 import hashlib
 from pathlib import Path
 
-from .mcp_server import SepaService, Settings
+from .archive import CATEGORIES, read_private_archive
 from .report import read_json
 from .sources import _validate_bars
 
-CATEGORIES = ("A", "B", "C", "D", "insufficient", "unavailable")
 BAR_FIELDS = ["date", "open", "high", "low", "close", "volume", "ma50", "ma150", "ma200"]
 UPDATE = {"expected": "交易日北京时间 17:00 左右", "source_url": "https://daxiapi.com/xingtai/vcp",
           "checked_on": "2026-11-19", "guaranteed": False}
@@ -24,12 +23,23 @@ def unavailable(day, generated_at, message):
             "observations": [message]}
 
 
+def _public_reason(row):
+    # Raw provider errors (including local replay paths) stay in report.json.
+    if row["category"] != "unavailable":
+        return None
+    return {
+        "FileNotFoundError": "缺少该证券的同日行情归档。",
+        "TimeoutError": "该证券的行情请求超时。",
+        "ValueError": "该证券的行情未通过数据校验。",
+    }.get(row.get("error_type"), "未能取得该证券的有效行情。")
+
+
 def export_report(directory):
     directory = Path(directory).resolve()
     run = read_json(directory / "run.json")
     if run.get("status") not in {"completed", "completed_empty"}:
         raise ValueError("SEPA 归档尚未成功完成")
-    report = SepaService(Settings(archive_root=directory.parent)).report(run["date"])
+    report = read_private_archive(directory, run["date"])
     if report["rows"] and report["market_rs"].get("status") != "available":
         raise ValueError("SEPA 研究报告未通过正式 RS 覆盖门槛")
     rows = []
@@ -38,7 +48,7 @@ def export_report(directory):
                   "category": row["category"], "close": row.get("close"),
                   "rs_percentile": (row.get("rs") or {}).get("percentile"),
                   "trend": row.get("trend"), "vcp": None, "quote": None, "bars": [],
-                  "reason": row.get("reason")}
+                  "reason": _public_reason(row)}
         if row.get("quote"):
             quote = row["quote"]
             path = (directory / quote["raw_capture_path"]).resolve()

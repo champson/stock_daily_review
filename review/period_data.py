@@ -12,6 +12,7 @@ from collections import Counter, defaultdict
 from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
+from .public_error import MarketDataError, public_error
 
 PERIODS = ("year", "month", "week")
 GBBQ_URL = "https://www.tdx.com.cn/products/data/data/dbf/gbbq.zip"
@@ -25,10 +26,6 @@ def _positive(value):
 
 def _day(value):
     return isinstance(value, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", value) and date.fromisoformat(value).isoformat() == value
-
-
-def _error(exc):
-    return f"{type(exc).__name__}：{str(exc)[:240]}"
 
 
 def _group():
@@ -54,7 +51,7 @@ def _anchors(day, basis):
     result = {p: basis["anchors"].get(p) for p in PERIODS}
     for period, anchor in result.items():
         if anchor is not None and (not _day(anchor) or date.fromisoformat(anchor) >= cutoffs[period]):
-            raise ValueError(f"{period} 周期锚点未通过日期核验")
+            raise MarketDataError(f"{period} 周期锚点未通过日期核验")
     return result
 
 
@@ -83,16 +80,16 @@ def _current(rows, day, observations):
 
 def _package_index(rows, day, wanted):
     if not isinstance(rows, list) or not rows:
-        raise ValueError("官方锚点盘后包为空或格式无效")
+        raise MarketDataError("官方锚点盘后包为空或格式无效")
     seen, result = set(), {}
     for row in rows:
         if (not isinstance(row, dict) or row.get("date") != day
                 or row.get("market") not in ("sh", "sz", "bj")
                 or not isinstance(row.get("code"), str) or not re.fullmatch(r"\d{6}", row["code"])):
-            raise ValueError("锚点盘后包混入其他日期或无效证券代码")
+            raise MarketDataError("锚点盘后包混入其他日期或无效证券代码")
         symbol = row["market"] + row["code"]
         if symbol in seen:
-            raise ValueError("锚点盘后包证券代码重复")
+            raise MarketDataError("锚点盘后包证券代码重复")
         seen.add(symbol)
         if symbol in wanted and _positive(row.get("close")):
             result[symbol] = row["close"]
@@ -105,18 +102,18 @@ def official_events(adapter):
     if key in adapter.cache:
         return adapter.cache[key]
     if error_key in adapter.cache:
-        raise ValueError(adapter.cache[error_key])
+        raise MarketDataError(adapter.cache[error_key])
     try:
         request = urllib.request.Request(GBBQ_URL, headers={"User-Agent": "stock-daily-review/1.0"})
         with urllib.request.urlopen(request, timeout=45) as response:
             payload = response.read(MAX_ARCHIVE_BYTES + 1)
             modified = response.headers.get("Last-Modified")
         if len(payload) > MAX_ARCHIVE_BYTES:
-            raise ValueError("官方除权事件压缩包超过大小限制")
+            raise MarketDataError("官方除权事件压缩包超过大小限制")
         from .tdx_adjustments import decode_gbbq_zip
         events = decode_gbbq_zip(payload)
         if not isinstance(events, list) or not events:
-            raise ValueError("官方完整除权事件包没有有效记录，不能假设所有证券无除权")
+            raise MarketDataError("官方完整除权事件包没有有效记录，不能假设所有证券无除权")
         grouped = defaultdict(list)
         for event in events:
             grouped[event["market"] + event["code"]].append(event)
@@ -131,8 +128,8 @@ def official_events(adapter):
         adapter.cache[key] = (dict(grouped), provenance)
         return adapter.cache[key]
     except (RuntimeError, ValueError, KeyError, TypeError, OSError, http.client.HTTPException) as exc:
-        adapter.cache[error_key] = "官方除权事件包不可用：" + _error(exc)
-        raise ValueError(adapter.cache[error_key]) from None
+        adapter.cache[error_key] = "官方除权事件包不可用：" + public_error(exc)
+        raise MarketDataError(adapter.cache[error_key]) from None
 
 
 def _finish(group):
@@ -170,7 +167,7 @@ def collect_period_prices(adapter, day, basis, current_stocks, convertibles):
                                         for p in adapter.provenance("period_anchor_prices", package))
         except (RuntimeError, ValueError, KeyError, TypeError, OSError) as exc:
             prices[stamp] = None
-            result["observations"].append(f"{stamp} 官方锚点价格不可用：{_error(exc)}")
+            result["observations"].append(f"{stamp} 官方锚点价格不可用：{public_error(exc)}")
     for period, stamp in anchors.items():
         if stamp is None:
             result["observations"].append(f"{period} 周期未取得官方交易日锚点。")
@@ -203,7 +200,7 @@ def collect_period_prices(adapter, day, basis, current_stocks, convertibles):
             events, event_source = official_events(adapter)
             result["provenance"].append(event_source)
         except (RuntimeError, ValueError, KeyError, TypeError, OSError) as exc:
-            stocks_group["observations"].append("复权未验证：" + _error(exc) + "；未将缺失事件数据当作因子1。")
+            stocks_group["observations"].append("复权未验证：" + public_error(exc) + "；未将缺失事件数据当作因子1。")
     if events is None:
         stocks_group["observations"].append("尚无完整且核验通过的除权事件依据，A股跨期价格留空。")
         _finish(stocks_group)
@@ -232,13 +229,13 @@ def collect_period_prices(adapter, day, basis, current_stocks, convertibles):
             try:
                 adjusted = adjusted_anchor(value, stamp, day, issuer_events)
                 if not _positive(adjusted):
-                    raise ValueError("复权锚点不是正有限价格")
+                    raise MarketDataError("复权锚点不是正有限价格")
                 row[period] = {"date": stamp, "raw_close": value, "adjusted_close": adjusted}
                 stocks_group["period_coverage"][period] += 1
             except (RuntimeError, ValueError, KeyError, TypeError, OSError) as exc:
                 adjustment_failures[period] += 1
                 if len(examples) < 10:
-                    examples.append({"symbol": symbol, "period": period, "reason": _error(exc)})
+                    examples.append({"symbol": symbol, "period": period, "reason": public_error(exc)})
         stocks_group["rows"].append(row)
     stocks_group["observations"].append("通达信GBBQ仿射前复权，期初价格归一到报告日原始收盘口径，保留完整计算精度。")
     if missing_stocks:

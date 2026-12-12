@@ -7,7 +7,8 @@ from unittest.mock import patch
 from pathlib import Path
 
 from review.sector_board import (collect_sector_board, fetch_history, hk_calendar,
-                                 log_ema_series, session_window, MIN_HISTORY, fetch_hk_history)
+                                 log_ema_series, session_window, MIN_HISTORY, fetch_hk_history,
+                                 REQUIRED_SESSIONS, _hk_year)
 
 DAY = '2026-11-18'
 SPEC = dict(name='测试行业', official_name='测试行业指数', code='TEST', issuer='CSI', group='CN',
@@ -53,10 +54,24 @@ class SectorBoardTests(unittest.TestCase):
         self.assertTrue(hk_calendar('2026-02-16')['open'])
         self.assertFalse(hk_calendar('2026-02-17')['open'])
         self.assertTrue(hk_calendar('2026-12-24')['open'])
+        self.assertFalse(hk_calendar('2027-01-01')['open'])
+        self.assertTrue(hk_calendar('2027-02-05')['open'])
+        self.assertFalse(hk_calendar('2027-02-08')['open'])
+        self.assertFalse(hk_calendar('2027-12-27')['open'])
+        self.assertEqual(session_window('2027-02-09',hk_calendar)[0][0],'2027-02-05')
         with self.assertRaises(ValueError):hk_calendar('2030-01-02')
         dates,_=session_window('2026-10-19',hk_calendar)
         self.assertEqual(dates[0],'2026-10-16')
         self.assertEqual(dates,sorted(dates,reverse=True))
+
+    def test_hk_calendar_missing_one_holiday_fails_closed(self):
+        path = Path(__file__).parents[2]/'config/hk-calendars/2027.json'
+        truncated = path.read_bytes().replace(b'    "2027-01-01",\n', b'')
+        self.assertNotIn(b'2027-01-01', truncated)
+        _hk_year.cache_clear()
+        with patch.object(Path, 'read_bytes', return_value=truncated), self.assertRaisesRegex(ValueError,'完整性'):
+            hk_calendar('2027-01-01')
+        self.assertFalse(hk_calendar('2027-01-01')['open'])
 
     def test_collects_ten_descending_dates_and_isolates_failed_series(self):
         other=dict(SPEC,secid='2.OTHER',code='OTHER')
@@ -76,11 +91,63 @@ class SectorBoardTests(unittest.TestCase):
     def test_missing_session_stale_tail_and_short_warmup_are_not_filled(self):
         adapter=SimpleNamespace(settings={'sector_board':[SPEC]},calendar=calendar)
         h=history()
-        for rows in [h[:-1],h[:-5]+h[-4:],h[-100:]]:
+        for rows in [h[:-1],h[:-5]+h[-4:],h[-100:],h[:-12]+h[-11:],h[:-259]+h[-258:]]:
             with patch('review.sector_board.fetch_history',return_value=(rows,PROVENANCE)):
                 board=collect_sector_board(adapter,DAY)
             self.assertEqual(board['status'],'unavailable')
             self.assertEqual(board['groups'][0]['rows'][0]['values'],[])
+
+    def test_cn_requires_calendar_sessions_not_bar_count(self):
+        rows = history()
+        closed = rows[-30]['date']
+        rows[-30]['close'] = 999
+        calls = []
+        def sessions(stamp):
+            calls.append(stamp)
+            return dict(calendar(stamp), open=stamp != closed)
+        other = dict(SPEC, secid='2.OTHER', code='OTHER')
+        adapter = SimpleNamespace(settings={'sector_board':[SPEC,other]},calendar=sessions)
+        with patch('review.sector_board.fetch_history',return_value=(rows,PROVENANCE)):
+            board = collect_sector_board(adapter,DAY)
+        group = board['groups'][0]
+        self.assertEqual(board['version'],2)
+        self.assertEqual(group['sample_size'],2)
+        self.assertEqual(len(calls),REQUIRED_SESSIONS+1)
+        self.assertEqual(len(group['history_dates']),259)
+        self.assertEqual(group['history_dates'][-10:][::-1],group['dates'])
+        self.assertNotIn(closed,group['history_dates'])
+        for row in group['rows']:
+            self.assertEqual([h['date'] for h in row['history']],group['history_dates'])
+
+    def test_missing_older_calendar_is_unavailable_before_fetch(self):
+        missing = history()[-12]['date']
+        def incomplete(stamp):
+            if stamp == missing:
+                raise OSError('/private/calendar.json')
+            return calendar(stamp)
+        adapter = SimpleNamespace(settings={'sector_board':[SPEC]},calendar=incomplete)
+        with patch('review.sector_board.fetch_history') as fetch:
+            board = collect_sector_board(adapter,DAY)
+        fetch.assert_not_called()
+        group = board['groups'][0]
+        self.assertEqual(group['dates'],[])
+        self.assertEqual(group['history_dates'],[])
+        self.assertEqual(group['status'],'unavailable')
+        self.assertNotIn('/private/',json.dumps(board))
+
+    def test_csi_null_row_does_not_cancel_other_markets(self):
+        hk = dict(SPEC,group='HK',currency='HKD',secid='2.HK',code='HK')
+        adapter = SimpleNamespace(settings={'sector_board':[SPEC,hk]},calendar=calendar)
+        bad = ({'code':200,'data':[None]},'https://www.csindex.com.cn/','2026-11-19T08:00:00Z')
+        with patch('review.sector_board.fetch_history',return_value=(history(),PROVENANCE)), \
+                patch('review.sector_board._read_json',return_value=bad):
+            board = collect_sector_board(adapter,DAY)
+        self.assertEqual(board['status'],'partial')
+        cn_group,hk_group = board['groups']
+        self.assertEqual(cn_group['status'],'available')
+        self.assertEqual(hk_group['status'],'unavailable')
+        self.assertIn('身份',hk_group['rows'][0]['reason'])
+        self.assertEqual(len(hk_group['history_dates']),259)
 
     def test_index_identity_strict_dates_and_close_validation(self):
         data={'code':'TEST','market':2,'name':'测试行业','klines':['2026-11-18,1,100,1,1,0,0,0']}

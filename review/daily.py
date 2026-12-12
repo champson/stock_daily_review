@@ -6,7 +6,7 @@ from pathlib import Path
 import sys
 from zoneinfo import ZoneInfo
 
-from .sepa.daily import run_daily
+from .sepa.daily import record_export_failure, run_daily
 from .sepa.site_report import export_report, unavailable
 from .sources import build_report
 
@@ -41,25 +41,33 @@ def with_sepa(report, archive_root, *, calendar_archive_dir=None, sepa_runner=No
         return report
     result = dict(report)
     stamp = datetime.now(ZoneInfo("Asia/Shanghai")).isoformat()
+    exporting = False
     try:
         options = {}
         if primary is not None:
-            from .sepa.calendar_mcp import default_calendar_adapter
-            options["calendar_factory"] = lambda directory: default_calendar_adapter(directory, primary=primary)
+            # Reuse the exact monthly flags and proofs selected for this report.
+            options["calendar_factory"] = lambda _: primary
         run = (sepa_runner or run_daily)(report["date"], archive_root, charts=False,
                                        calendar_archive_dir=calendar_archive_dir, **options)
         if run["status"] not in {"completed", "completed_empty", "already_completed"}:
             result["sepa"] = unavailable(report["date"], stamp, _sepa_failure_message(run))
         else:
+            exporting = True
             result["sepa"] = export_report(run["output_dir"])
             if result["sepa"]["date"] != report["date"]:
                 raise ValueError("SEPA 与市场复盘日期不一致")
-    except (ValueError, OSError, RuntimeError, ImportError, KeyError) as exc:
+    except (ValueError, OSError, RuntimeError, ImportError, KeyError, TypeError, IndexError, AttributeError, OverflowError) as exc:
         # Do not include arbitrary provider payloads or credentials in the Site.
-        result["sepa"] = unavailable(report["date"], stamp,
-            "SEPA 本日未完成（" + type(exc).__name__ + "）；请查看本次私有运行诊断，成功历史已保留。")
+        message = "SEPA 本日未完成，成功历史已保留。"
+        if exporting:
+            message = "SEPA 研究归档已保留，网页导出未通过校验。"
+            try:
+                record_export_failure(archive_root, report["date"], exc)
+            except (OSError, ValueError, RuntimeError):
+                print("SEPA 网页导出诊断未能写入私有归档。", file=sys.stderr)
+        result["sepa"] = unavailable(report["date"], stamp, message)
     if result["sepa"]["status"] == "unavailable":
-        print("SEPA 尚未完成；诊断位于私有归档 .attempts 目录。", file=sys.stderr)
+        print("SEPA 网页导出失败。" if exporting else "SEPA 尚未完成。", file=sys.stderr)
     if result["sepa"]["status"] != "available" and result.get("status") == "complete":
         result["status"] = "partial"
     result["generated_at"] = datetime.now(ZoneInfo("Asia/Shanghai")).isoformat()
@@ -77,8 +85,19 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         from .a_stock_data import AStockData
+        from .calendar import CalendarArchive, PACKAGED
+        from .sepa.calendar_mcp import McpCalendarAdapter, configured_calendar_client
         config = json.loads(args.config.read_text())
-        primary = AStockData(config["primary"], package_cache_directory=args.package_cache_dir)
+        try:
+            client = configured_calendar_client()
+        except ValueError:
+            print("可选的月历 MCP 配置无效，继续核验官方来源与月历归档。", file=sys.stderr)
+            client = None
+        fallback = McpCalendarAdapter(
+            CalendarArchive(config["primary"].get("calendar_archive_directory", PACKAGED)),
+            client=client, archive_directory=args.calendar_archive_dir)
+        primary = AStockData(config["primary"], package_cache_directory=args.package_cache_dir,
+                             calendar_fallback=fallback, report_day=args.date)
         base = build_report(config, args.date, primary=primary)
         result = with_sepa(base, args.sepa_archive, calendar_archive_dir=args.calendar_archive_dir,
                            primary=primary)

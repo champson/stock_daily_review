@@ -13,12 +13,12 @@ from tempfile import TemporaryDirectory
 
 def replay_archive(directory, output_root, *, charts=False, now=None, allow_unranked=False):
     from .daily import _existing, run_daily
-    from .mcp_server import SepaService, Settings
+    from .archive import read_private_archive
     directory = Path(directory).resolve()
     record = json.loads((directory / "run.json").read_text())
     day = record["date"]
     _existing(directory, day, allow_unranked=allow_unranked)
-    report = SepaService(Settings(archive_root=directory.parent)).report(day)
+    report = read_private_archive(directory, day)
     month = json.loads((directory / "calendar-month.json").read_text())
     candidates = json.loads((directory / "inputs/daxi-candidates.json").read_text())
 

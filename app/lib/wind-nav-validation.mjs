@@ -8,7 +8,7 @@ export function validateWindNav(row, reportDate) {
         || row.nav_basis!=='公布单位净值（非累计净值、非复权净值、非IOPV）'
         || typeof row.nav!=='number' || !Number.isFinite(row.nav) || row.nav<=0
         || p.source_url!=='https://www.wind.com.cn/' || p.tool_name!=='fund_get_nav' || p.transport!=='connected_mcp'
-        || typeof p.source_name!=='string' || !p.source_name || !Number.isFinite(Date.parse(p.fetched_at))
+        || typeof p.source_name!=='string' || !p.source_name.trim() || !Number.isFinite(Date.parse(p.fetched_at))
         || !/^[a-f0-9]{64}$/.test(p.capture_sha256)
         || typeof row.premium_pct!=='number' || !Number.isFinite(row.premium_pct)
         || Math.abs(row.premium_pct-(row.close/row.nav-1)*100)>.000050001)

@@ -31,21 +31,24 @@ class PublishAuthorizationTests(unittest.TestCase):
         sections["indices"] = analyze("indices", [{"symbol": "fixture", "date": "2026-10-13", "close": 1}])
         report = {"date": "2026-10-13", "status": "partial", "sections": sections}
         responses = [
-            io.BytesIO(json.dumps({"saved": {"key": "fixture-only"}}).encode()),
-            io.BytesIO(json.dumps({"report": report}).encode()),
+            io.BytesIO(json.dumps({"report": None, "revision": "none"}).encode()),
+            io.BytesIO(json.dumps({"saved": {"key": "fixture-only", "sha256": "a" * 64}}).encode()),
+            io.BytesIO(json.dumps({"report": report, "revision": "a" * 64}).encode()),
         ]
         opener = Mock()
         opener.open.side_effect = responses
         with patch("urllib.request.build_opener", return_value=opener):
             result = publish("https://stock-review.example", "placeholder-service-token", report)
-        self.assertEqual(result, {"key": "fixture-only"})
-        post_request = opener.open.call_args_list[0].args[0]
+        self.assertEqual(result, {"key": "fixture-only", "sha256": "a" * 64})
+        self.assertEqual(opener.open.call_args_list[0].args[0].get_method(), "GET")
+        post_request = opener.open.call_args_list[1].args[0]
+        self.assertEqual(post_request.get_header("X-review-base"), "none")
         headers = {name.lower(): value for name, value in post_request.header_items()}
         self.assertEqual(headers["oai-sites-authorization"], "Bearer placeholder-service-token")
         self.assertEqual(headers["x-review-write-token"], derive_write_token("placeholder-service-token"))
         self.assertNotEqual(headers["x-review-write-token"], "placeholder-service-token")
         self.assertEqual(post_request.get_method(), "POST")
-        read_request = opener.open.call_args_list[1].args[0]
+        read_request = opener.open.call_args_list[2].args[0]
         self.assertEqual(read_request.get_method(), "GET")
         self.assertEqual(read_request.full_url, "https://stock-review.example/api/reports?date=2026-10-13")
         self.assertIsNone(read_request.get_header("X-review-write-token"))

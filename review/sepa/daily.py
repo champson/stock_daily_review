@@ -38,6 +38,31 @@ def _private_json(path, value):
     path.chmod(0o600)
 
 
+def _attempt_path(root, day, stamp):
+    attempt_id = stamp.astimezone(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ") + "-" + secrets.token_hex(4)
+    directory = root
+    for component in (".attempts", day):
+        directory = directory / component
+        if directory.is_symlink():
+            raise ValueError("私有诊断目录不能是符号链接")
+        directory.mkdir(mode=0o700, exist_ok=True)
+        directory.chmod(0o700)
+    return directory / attempt_id
+
+
+def record_export_failure(root, day, exc):
+    """Keep export diagnostics outside the immutable completed archive."""
+    from .report import validate_date
+    stamp = _now()
+    attempt = _attempt_path(Path(root).resolve(strict=True), validate_date(day), stamp)
+    attempt.mkdir(mode=0o700)
+    _private_json(attempt / "run.json", {
+        "schema_version": 1, "date": day, "status": "failed", "stage": "site_export",
+        "attempt_id": attempt.name, "entrypoint": "review.daily", "finished_at": stamp.isoformat(),
+        "error_type": type(exc).__name__, "error": str(exc)[:500],
+    })
+
+
 def _seal_private(directory):
     for item in directory.rglob("*"):
         if item.is_symlink():
@@ -182,18 +207,12 @@ def run_daily(day=None, output_root=None, *, config_path=None, price_dir=None,
             except (ValueError, OSError, TypeError) as exc:
                 return {"date": day, "status": "failed", "stage": "existing_output",
                         "error_type": type(exc).__name__, "error": str(exc), "output_dir": str(target)}
-        attempt_id = stamp.astimezone(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ") + "-" + secrets.token_hex(4)
-        attempt_root = root / ".attempts"
-        attempt_root.mkdir(mode=0o700, exist_ok=True)
-        attempt_root.chmod(0o700)
-        attempts = attempt_root / day
-        attempts.mkdir(mode=0o700, exist_ok=True)
-        attempt = attempts / attempt_id
+        attempt = _attempt_path(root, day, stamp)
 
         def generate(directory):
             from .report import read_json, require_config, build_report
             from .__main__ import _write_csv
-            record = {"schema_version": 1, "date": day, "attempt_id": attempt_id,
+            record = {"schema_version": 1, "date": day, "attempt_id": attempt.name,
                       "analysis_version": ANALYSIS_VERSION,
                       "started_at": stamp.isoformat(), "timezone": "Asia/Shanghai",
                       "status": "failed", "stage": "calendar", "entrypoint": "review.sepa.daily",
