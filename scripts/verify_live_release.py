@@ -19,7 +19,7 @@ def verify(url, release, token=None):
     opener=urllib.request.build_opener(NoRedirect())
     service={'OAI-Sites-Authorization':'Bearer '+token} if token else {}
     def request(path,body=None,headers=None):
-        r=urllib.request.Request(origin+path,data=body,headers=headers or {},method='POST' if body is not None else 'GET')
+        r=urllib.request.Request(origin+path,data=body,headers={'User-Agent':'stock-daily-review/1.0', 'Accept':'*/*', **(headers or {})},method='POST' if body is not None else 'GET')
         try:
             with opener.open(r,timeout=45) as response:
                 return response.status,response.read()

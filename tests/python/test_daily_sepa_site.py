@@ -91,6 +91,26 @@ class CombinedDailyTests(unittest.TestCase):
         with patch("review.daily.export_report", return_value={"date": "2026-11-17", "status": "available"}):
             self.assertEqual(with_sepa(base, "/unused", sepa_runner=loader)["sepa"]["status"], "unavailable")
 
+    def test_export_diagnostics_stay_private_and_preserve_valid_market(self):
+        base = {"date": DAY, "status": "complete", "sections": {"stocks": {"sample_size": 10}}}
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            archive = root / DAY
+            archive.mkdir()
+            loader = Mock(return_value={"status": "completed", "output_dir": str(archive)})
+            with patch("review.daily.export_report", side_effect=ValueError("private export details")):
+                result = with_sepa(base, root, sepa_runner=loader)
+            self.assertEqual(result["sections"], base["sections"])
+            self.assertEqual(result["sepa"]["status"], "unavailable")
+            self.assertIn("网页导出", result["sepa"]["observations"][0])
+            self.assertNotIn("private export details", json.dumps(result))
+            self.assertEqual(list(archive.iterdir()), [])
+            [diagnostic] = (root / ".attempts" / DAY).glob("*/run.json")
+            record = json.loads(diagnostic.read_text())
+            self.assertEqual(record["stage"], "site_export")
+            self.assertEqual(record["error"], "private export details")
+            self.assertEqual(diagnostic.stat().st_mode & 0o777, 0o600)
+
     def test_site_export_normalizes_volume_and_excludes_private_source_and_events(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary) / DAY
@@ -108,8 +128,7 @@ class CombinedDailyTests(unittest.TestCase):
                                 "category": "C", "close": 11, "trend": {}, "vcp": {"state": "building", "events": ["private-replay"]},
                                 "quote": {"source": "tencent", "adjustment": "qfq", "volume_unit": "shares",
                                           "raw_capture_path": "quote.json", "raw_capture_sha256": hashlib.sha256(raw).hexdigest()}}]}
-            with patch("review.sepa.site_report.SepaService") as service:
-                service.return_value.report.return_value = report
+            with patch("review.sepa.site_report.read_private_archive", return_value=report):
                 result = export_report(root)
                 self.assertEqual(result["rows"][0]["bars"][0][5], 12300)
                 self.assertEqual(result["rows"][0]["bars"][0][6:], [None, None, None])

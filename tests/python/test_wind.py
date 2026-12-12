@@ -12,7 +12,7 @@ from review.sector_board import hk_calendar
 
 DAY = '2026-11-30'
 CODE = '987024.CNI'
-IDENTITY = {'wind_code': CODE, 'profile_name': '国证港股通消费主题指数'}
+IDENTITY = {'group': 'HK', 'wind_code': CODE, 'profile_name': '国证港股通消费主题指数'}
 
 
 def save(root, file, tool, args, data, error=False):
@@ -22,29 +22,37 @@ def save(root, file, tool, args, data, error=False):
         'result': {'isError': error, 'content': [{'type': 'text', 'text': text}]}}, ensure_ascii=False))
 
 
-def nav(root, stamp=DAY, currency='人民币元', value='2', code='510050.SH', error=False):
+def nav(root, stamp=DAY, currency='人民币元', value='2', code='510050.SH', error=False, name='ETF测试'):
     table = '| ' + ' | '.join(NAV_HEADER) + ' |\n|' + '|'.join(['---']*7) + '|\n'
-    table += f'| 1 | {code} | ETF测试 | {stamp} | {value} | {currency} | 公布单位净值基金 |'
+    table += f'| 1 | {code} | {name} | {stamp} | {value} | {currency} | 公布单位净值基金 |'
     save(root, 'etf-nav.json', 'fund_get_nav', {'windCodes': ['510050.SH'], 'asOfDate': DAY, 'includeFields': NAV_FIELDS}, table, error)
 
 
-def index(root):
+def index(root, secid='0.987024'):
+    identity = json.loads(CONFIG.read_text())['indices'][secid]
+    code, key = identity['wind_code'], identity['group']
     start, end = date(2025, 6, 1), date.fromisoformat(DAY)
     days = [(start+timedelta(days=i)).isoformat() for i in range((end-start).days+1)]
-    sessions = [d for d in days if hk_calendar(d)['open']]
-    group = {'key': 'HK', 'dates': sessions[-10:][::-1], 'previous_date': sessions[-2], 'history_dates': sessions,
+    if key == 'HK':
+        sessions = [d for d in days if hk_calendar(d)['open']]
+    else:
+        sessions = sorted(r['date'] for p in (CONFIG.parent/'calendars').glob('????-??.json')
+                          for r in json.loads(p.read_text())['rows'] if r['is_open'] and r['date'] <= DAY)[-259:]
+    group = {'key': key, 'dates': sessions[-10:][::-1], 'previous_date': sessions[-2], 'history_dates': sessions,
              'rows': [], 'sample_size': 0, 'configured_count': 1, 'status': 'unavailable', 'observations': []}
-    row = {'secid': '0.987024', 'code': '987024', 'currency': 'HKD', 'status': 'unavailable', 'date': DAY,
+    row = {'secid': secid, 'code': code.split('.')[0], 'currency': 'HKD' if key == 'HK' else 'CNY',
+           'status': 'unavailable', 'date': DAY,
            'history': [], 'values': [], 'close': None, 'change_pct': None, 'provenance': None, 'reason': 'primary missing'}
     group['rows'] = [row]
-    save(root, f'profile-{CODE}.json', 'securities_get_profile', {'windCode': CODE},
-         {'windCode': CODE, 'items': [{'name': '指数名称', 'value': IDENTITY['profile_name']},
+    save(root, f'profile-{code}.json', 'securities_get_profile', {'windCode': code},
+         {'windCode': code, 'items': [{'name': '指数名称', 'value': identity['profile_name']},
                                      {'name': '收益处理方式', 'value': '价格指数'}, {'name': '缺失字段'}]})
     rows = [[d+'T00:00:00.000+08:00', str(100+i/10)] for i,d in enumerate(sessions)]
     rows[20][0] = rows[20][0].replace('+08:00', '+00:00')
-    save(root, f'history-{CODE}.json', 'get_index_kline',
-         {'windcode': CODE, 'begin_date': start.isoformat(), 'end_date': DAY, 'period': '10', 'count': 0},
-         {'data': {'columns': [{'name': 'TIME'}, {'name': 'MATCH'}], 'rows': rows, 'unit': {'TURNOVER 单位：': '港币'}}, 'error': None})
+    save(root, f'history-{code}.json', 'get_index_kline',
+         {'windcode': code, 'begin_date': start.isoformat(), 'end_date': DAY, 'period': '10', 'count': 0},
+         {'data': {'columns': [{'name': 'TIME'}, {'name': 'MATCH'}], 'rows': rows,
+                   'unit': {'TURNOVER 单位：': '港币' if key == 'HK' else '元'}}, 'error': None})
     return row, group
 
 
@@ -60,7 +68,8 @@ class WindTests(unittest.TestCase):
         self.assertEqual(values['510050.SH']['nav'], 2)
         self.assertEqual(values['510050.SH']['nav_unit'], '元/份')
         self.assertFalse(errors)
-        for kwargs in [{'stamp': '2026-11-27'}, {'currency': '美元'}, {'value': '0'}, {'value': 'NaN'}]:
+        for kwargs in [{'stamp': '2026-11-27'}, {'currency': '美元'}, {'value': '0'}, {'value': 'NaN'},
+                       {'name': '   '}, {'name': '--'}]:
             nav(self.root, **kwargs)
             values, errors = read_nav(self.root/'etf-nav.json', DAY)
             self.assertEqual(values, {})
@@ -156,6 +165,79 @@ class WindTests(unittest.TestCase):
         row = read_microcap(self.root, identity, report)
         self.assertIsNone(row['previous_close'])
         self.assertEqual(row['previous_close_date'], report['market_data']['calendar_basis']['bias25_dates'][-2])
+
+    def test_obsolete_microcap_not_published_when_replacement_unavailable(self):
+        _, report = self.micro_fixture()
+        report['market_data']['special_indices']['rows'] = [
+            {'matrix_key': 'special_microcap', 'provider': 'Wind MCP', 'symbol': '868008.WI'}]
+        (self.root/'profile-8841431.WI.json').unlink()
+        result, summary = apply(report, self.root)
+        self.assertEqual(result['market_data']['special_indices']['rows'], [])
+        self.assertEqual(summary['special_indices_filled'], 0)
+        self.assertEqual(summary['issues'][0]['item'], 'special_microcap')
+
+    def test_empty_board_and_unverified_name_stay_unavailable(self):
+        nav(self.root, name=' ')
+        report = {'date': DAY, 'source': 'a-stock-data', 'provenance': [],
+                  'sections': {'etfs': {'rows': [{'symbol': 'sh510050', 'date': DAY, 'close': 2.1}]}},
+                  'market_data': {'sector_board': {'groups': [], 'status': 'unavailable'}},
+                  'sepa': {'date': DAY, 'status': 'available'}}
+        result, summary = apply(report, self.root)
+        self.assertEqual(result, report)
+        self.assertEqual(summary['etf_nav_filled'], 0)
+        self.assertEqual(summary['issues'], [{'item': '510050.SH', 'reason': 'nav_name_unverified'}])
+
+    def test_mainland_and_hstech_price_supplements_have_separate_coverage(self):
+        _, cn = index(self.root, '0.399986')
+        _, hk = index(self.root, '124.HSTECH')
+        report = {'date': DAY, 'source': 'a-stock-data', 'provenance': [],
+                  'sections': {'etfs': {'rows': []}},
+                  'market_data': {'sector_board': {'version': 2, 'groups': [cn, hk], 'status': 'unavailable'}},
+                  'sepa': {'date': DAY, 'status': 'available'}}
+        self.assertEqual([r['arguments']['windCode'] for r in plan(report) if r['tool_name']=='securities_get_profile'],
+                         ['399986.SZ', 'HSTECH.HI'])
+        result, summary = apply(report, self.root)
+        self.assertEqual((summary['cn_indices_filled'], summary['hk_indices_filled']), (1, 1))
+        self.assertTrue(summary['sepa_unchanged'])
+        self.assertEqual(plan(result), [])
+        groups = result['market_data']['sector_board']['groups']
+        self.assertEqual([g['rows'][0]['provenance']['currency'] for g in groups], ['CNY', 'HKD'])
+        self.assertEqual([h['date'] for h in groups[0]['rows'][0]['history']], cn['history_dates'])
+        for mutation in [lambda p: p['data']['rows'].pop(-12),
+                         lambda p: p['data']['unit'].update({'TURNOVER 单位：': '港币'})]:
+            index(self.root, '0.399986')
+            self.mutate('history-399986.SZ.json', mutation)
+            failed, summary = apply(report, self.root)
+            self.assertEqual((summary['cn_indices_filled'], summary['hk_indices_filled']), (0, 1))
+            self.assertEqual(failed['market_data']['sector_board']['status'], 'partial')
+            self.assertEqual(failed['market_data']['sector_board']['groups'][0], cn)
+        cn['history_dates'] = []
+        self.assertEqual(len(plan(report)), 2)
+        _, summary = apply(report, self.root)
+        self.assertEqual(summary['issues'][0]['reason'], 'index_calendar_invalid')
+
+    def test_mapping_and_plan_cover_every_configured_board_without_replacing_primary(self):
+        specs = json.loads((CONFIG.parent/'review.json').read_text())['primary']['sector_board']
+        identities = json.loads(CONFIG.read_text())['indices']
+        self.assertEqual({s['secid'] for s in specs}, set(identities))
+        _, cn = index(self.root, '0.399986')
+        _, hk = index(self.root, '124.HSTECH')
+        for group in [cn, hk]:
+            group['rows'] = [dict(s, date=DAY, status='unavailable') for s in specs if s['group']==group['key']]
+            for row in group['rows']:
+                identity = identities[row['secid']]
+                self.assertEqual(identity['group'], group['key'])
+                self.assertEqual(identity['wind_code'].split('.')[0], row['code'])
+                if group['key']=='CN':
+                    self.assertEqual(identity['profile_name'], row['official_name'])
+        self.assertEqual((len(cn['rows']), len(hk['rows'])), (35, 9))
+        report = {'date': DAY, 'sections': {'etfs': {'rows': []}},
+                  'market_data': {'sector_board': {'groups': [cn, hk]}}}
+        requests = plan(report)
+        self.assertEqual(len(requests), 88)
+        self.assertEqual(len({r['file'] for r in requests}), 88)
+        cn['rows'][0]['status'] = 'available'
+        self.assertEqual(plan(report), requests[2:])
 
     def test_hk_identity_currency_stale_tail_and_recent_gaps_rejected(self):
         for mutation in [lambda p: p['data']['rows'].pop(),

@@ -28,6 +28,49 @@ test('HK history must cover every independently recorded market session, includi
  r.history.splice(5,0,original);g.history_dates.reverse();assert.throws(()=>validateSectorBoard(b,b.date),/板块/);
 });
 
+test('v2 mainland rows require the full official session suffix even when the latest 10 dates match',()=>{
+ const b=fixture(),g=b.groups[0],r=g.rows[0];
+ b.version=2;
+ assert.throws(()=>validateSectorBoard(b,b.date),/板块/);
+ g.history_dates=r.history.map(h=>h.date);
+ validateSectorBoard(b,b.date);
+ for(const mutate of [
+  x=>x.history_dates.splice(-12,1),
+  x=>x.rows[0].history.splice(-12,1),
+  x=>x.history_dates=[],
+  x=>x.history_dates.reverse(),
+  x=>x.dates[9]=x.history_dates.at(-11),
+ ]){
+  const bad=structuredClone(b);
+  mutate(bad.groups[0]);
+  assert.throws(()=>validateSectorBoard(bad,b.date),/板块/);
+ }
+ b.status=g.status=r.status='unavailable';
+ Object.assign(g,{dates:[],previous_date:null,history_dates:[],sample_size:0});
+ Object.assign(r,{date:null,reason:'calendar unavailable',history:[],values:[],close:null,change_pct:null,provenance:null});
+ validateSectorBoard(b,b.date);
+});
+
+test('Wind mainland and HSTECH require exact market, index and local currency',()=>{
+ for(const [key,currency,secid,windCode,source] of [
+  ['CN','CNY','0.399986','399986.SZ','中证银行指数'],
+  ['HK','HKD','124.HSTECH','HSTECH.HI','恒生科技指数']
+ ]){
+  const b=fixture(),g=b.groups[0],r=g.rows[0];
+  b.version=2;
+  g.key=key;
+  g.history_dates=r.history.map(h=>h.date);
+  Object.assign(r,{code:windCode.split('.')[0],secid,currency});
+  r.provenance={provider:'wind',source_url:'https://www.wind.com.cn/',source_name:source,fetched_at:'2026-11-19T08:00:00Z',tool_name:'get_index_kline',transport:'connected_mcp',wind_code:windCode,currency,price_type:'price_index',unit:'点',data_date:r.date,history_start:r.history[0].date,capture_sha256:'a'.repeat(64),profile_sha256:'b'.repeat(64)};
+  validateSectorBoard(b,b.date);
+  r.provenance.currency=currency==='CNY'?'HKD':'CNY';
+  assert.throws(()=>validateSectorBoard(b,b.date),/板块/);
+  r.currency=r.provenance.currency;
+  g.key=key==='CN'?'HK':'CN';
+  assert.throws(()=>validateSectorBoard(b,b.date),/板块/);
+ }
+});
+
 test('Wind requires verified identity, currency, capture provenance and the same EMA/calendar checks',()=>{
  const b=fixture(),g=b.groups[0],r=g.rows[0];g.key='HK';r.currency='HKD';g.history_dates=r.history.map(h=>h.date);
  Object.assign(r,{code:'987024',secid:'0.987024',issuer:'CNI'});

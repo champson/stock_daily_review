@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import math
 from datetime import date
 from pathlib import Path
 
@@ -14,7 +15,14 @@ def read_json(path):
     def reject_nonfinite(value):
         raise ValueError(f"JSON 中有非有限数值 {value}")
 
-    return json.loads(Path(path).read_text(encoding="utf-8-sig"), parse_constant=reject_nonfinite)
+    def finite_float(value):
+        number = float(value)
+        if not math.isfinite(number):
+            reject_nonfinite(value)
+        return number
+
+    return json.loads(Path(path).read_text(encoding="utf-8-sig"), parse_constant=reject_nonfinite,
+                      parse_float=finite_float)
 
 
 def write_json(path, payload):

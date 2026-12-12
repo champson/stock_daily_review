@@ -13,22 +13,12 @@ import tempfile
 from datetime import date, datetime
 from pathlib import Path
 from urllib.parse import parse_qsl, urlsplit
-from zoneinfo import ZoneInfo
 
+from ..calendar import (ARCHIVE_SOURCE, OFFICIAL_URL, PACKAGED, trusted_archive as _trusted_archive,
+                        unique_keys as _unique_keys)
 from ..mcp_client import MCPClient, MCPError
 
-OFFICIAL_URL = "https://www.szse.cn/api/report/exchange/onepersistenthour/monthList"
-ARCHIVE_SOURCE = "深交所（官方月历归档）"
 MAX_JSON_BYTES = 262_144
-
-
-def _unique_keys(pairs):
-    result = {}
-    for key, value in pairs:
-        if key in result:
-            raise ValueError("月历 JSON 包含重复字段")
-        result[key] = value
-    return result
 
 
 def _json_bytes(raw):
@@ -226,32 +216,6 @@ def import_manifest(path, archive_directory):
             for year, month, _, value, digest in entries]
 
 
-def _trusted_archive(path, year, month):
-    """Read the explicitly selected official archive, never relabel it as live MCP."""
-    label = _month_args(year, month)
-    payload, raw = _read_json(path)
-    fields = {"version", "calendar_month", "source", "source_url", "fetched_at", "rows"}
-    if (not isinstance(payload, dict) or set(payload) != fields
-            or type(payload["version"]) is not int or payload["version"] != 1
-            or payload["calendar_month"] != label or payload["source"] != ARCHIVE_SOURCE):
-        raise ValueError("官方归档 schema 或来源未通过核验")
-    _official_url(payload["source_url"], year, month)
-    _timestamp(payload["fetched_at"])
-    expected = {date(year, month, n).isoformat() for n in range(1, calendar.monthrange(year, month)[1] + 1)}
-    rows = payload["rows"]
-    if (not isinstance(rows, list) or len(rows) != len(expected)
-            or any(not isinstance(row, dict) or set(row) != {"date", "is_open"}
-                   or type(row["is_open"]) is not bool or row["date"] not in expected for row in rows)
-            or {row["date"] for row in rows} != expected):
-        raise ValueError("官方归档月历缺日、重复、错月或开市标记异常")
-    return {"rows": sorted(rows, key=lambda row: row["date"]), "source": ARCHIVE_SOURCE,
-            "source_url": payload["source_url"], "fetched_at": payload["fetched_at"],
-            "warning": "使用已核验官方月历归档；此来源不是本次实时 MCP 获取。",
-            "provenance": {"provider": "szse", "transport": "trusted_archive", "calendar_month": label,
-                           "source_url": payload["source_url"], "fetched_at": payload["fetched_at"],
-                           "archive_sha256": hashlib.sha256(raw).hexdigest()}}
-
-
 def configured_calendar_client():
     """Only explicit user-configured remote MCP; no inferred connector URL."""
     url = os.environ.get("SEPA_CALENDAR_MCP_URL", "").strip()
@@ -271,7 +235,7 @@ def default_calendar_adapter(archive_directory=None, *, primary=None):
     """Keep packaged verified months available when the operator adds new ones."""
     from ..a_stock_data import AStockData
 
-    packaged = Path(__file__).resolve().parents[2] / "config" / "calendars"
+    packaged = PACKAGED
     directory = Path(archive_directory) if archive_directory is not None else packaged
     adapter = primary if primary is not None else AStockData({"tdx_official_calendar_fallback": True})
     if directory.resolve() != packaged:

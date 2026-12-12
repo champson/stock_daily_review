@@ -3,20 +3,23 @@
 Formula: https://xueqiu.com/3559889031/354857867 (the final executable formula).
 Source histories are price-index points in each index's published currency.
 """
+import hashlib
 import json
 import math
 import re
 from functools import lru_cache
 from concurrent.futures import ThreadPoolExecutor
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
+from .public_error import MarketDataError, public_error
 from .index_history_fallbacks import _read_json, EASTMONEY_URL
 
 METHOD = "ln-close-minus-ema20-ln-close-v1"
 FORMULA_URL = "https://xueqiu.com/3559889031/354857867"
 MIN_HISTORY = 250
 DISPLAY_DAYS = 10
+REQUIRED_SESSIONS = MIN_HISTORY + DISPLAY_DAYS - 1
 MAX_HISTORY = 640
 
 
@@ -31,7 +34,7 @@ def log_ema_series(history):
         stamp, close = item.get("date"), item.get("close")
         if (not isinstance(stamp, str) or date.fromisoformat(stamp).isoformat() != stamp
                 or stamp <= previous or not positive(close)):
-            raise ValueError("板块历史日期乱序、重复或收盘价无效")
+            raise MarketDataError("板块历史日期乱序、重复或收盘价无效")
         previous = stamp
         value = math.log(close)
         ema = value if ema is None else (2 / 21) * value + (19 / 21) * ema
@@ -49,48 +52,64 @@ def fetch_history(spec, start, end):
     })
     data = payload.get("data")
     if payload.get("rc", 0) != 0 or not isinstance(data, dict):
-        raise ValueError("指数历史源未返回有效数据")
+        raise MarketDataError("指数历史源未返回有效数据")
     if str(data.get("code")) != code or str(data.get("market")) != market:
-        raise ValueError("指数历史返回代码或市场与配置不一致")
+        raise MarketDataError("指数历史返回代码或市场与配置不一致")
     name = data.get("name")
     if name not in spec["source_names"]:
-        raise ValueError(f"指数历史返回名称未通过核验：{name}")
+        raise MarketDataError("指数历史返回名称未通过核验")
     raw = data.get("klines")
     if not isinstance(raw, list) or not raw:
-        raise ValueError("指数历史为空")
+        raise MarketDataError("指数历史为空")
     history, previous = [], ""
     for line in raw:
         parts = line.split(",") if isinstance(line, str) else []
         if len(parts) != 8:
-            raise ValueError("指数历史字段格式改变")
+            raise MarketDataError("指数历史字段格式改变")
         stamp = parts[0]
         if date.fromisoformat(stamp).isoformat() != stamp or not start <= stamp <= end or stamp <= previous:
-            raise ValueError("指数历史日期越界、乱序或重复")
+            raise MarketDataError("指数历史日期越界、乱序或重复")
         close = float(parts[2])
         if not positive(close):
-            raise ValueError("指数收盘价无效")
+            raise MarketDataError("指数收盘价无效")
         previous = stamp
         history.append({"date": stamp, "close": close})
     return history[-MAX_HISTORY:], {"provider": "eastmoney", "source_url": url,
                                     "fetched_at": fetched_at, "source_name": name}
 
 
-@lru_cache(maxsize=2000)
-def hk_calendar(day):
-    year = date.fromisoformat(day).year
+# Pin complete HKEX notices rather than accepting a partially copied holiday list.
+HKEX_SHA256 = {
+    2025: "d7556cc9fcb18217ff132fa5692b2a01fb38c6d153f774540db79ba1acb98e07",
+    2026: "5ad97b396db670c8f494115075c4b8496d6f5bc0564bcc042ed96becf1d1ec80",
+    2027: "39d80c9efb6371d0ab92a604f4f0eb62611706d7cb596dbae20b4386a89fe085",
+}
+
+
+@lru_cache(maxsize=8)
+def _hk_year(year):
     path = Path(__file__).parents[1] / "config" / "hk-calendars" / f"{year}.json"
-    if not path.exists():
-        raise ValueError(f"{year} 年港交所交易日历尚未核验")
-    data = json.loads(path.read_text())
-    if data.get("year") != year or data.get("source") != "HKEX" or not data.get("source_url", "").startswith("https://www.hkex.com.hk/"):
-        raise ValueError("港交所年度日历归档无效")
-    holidays = data.get("holidays")
-    if not isinstance(holidays, list) or len(holidays) < 10 or len(set(holidays)) != len(holidays):
-        raise ValueError("港交所年度日历不完整")
-    if any(date.fromisoformat(d).year != year for d in holidays):
-        raise ValueError("港交所年度日历错年")
-    return {"date": day, "open": date.fromisoformat(day).weekday() < 5 and day not in holidays,
-            "source": data["source"], "source_url": data["source_url"], "fetched_at": data["fetched_at"]}
+    if year not in HKEX_SHA256 or not path.exists():
+        raise MarketDataError(f"{year} 年港交所交易日历尚未核验")
+    raw = path.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != HKEX_SHA256[year]:
+        raise MarketDataError("港交所年度日历归档未通过完整性校验")
+    data = json.loads(raw)
+    if (not isinstance(data, dict) or data.get("year") != year or data.get("source") != "HKEX"
+            or datetime.fromisoformat(data["fetched_at"]).utcoffset() is None
+            or not isinstance(data.get("source_url"), str) or not data["source_url"].startswith("https://www.hkex.com.hk/")):
+        raise MarketDataError("港交所年度日历归档无效")
+    days = data["holidays"] + data["half_days"]
+    if (not data["holidays"] or len(days) != len(set(days))
+            or any(d.year != year or d.weekday() >= 5 for d in map(date.fromisoformat, days))):
+        raise MarketDataError("港交所年度休市日或半日市日期无效")
+    return frozenset(data["holidays"]), {k: data[k] for k in ("source", "source_url", "fetched_at")}
+
+
+def hk_calendar(day):
+    parsed = date.fromisoformat(day)
+    holidays, source = _hk_year(parsed.year)
+    return {"date": day, "open": parsed.weekday() < 5 and day not in holidays, **source}
 
 
 CSI_URL = "https://www.csindex.com.cn/csindex-home/perf/index-perf"
@@ -109,67 +128,75 @@ def fetch_hk_history(spec, start, end, sessions):
             params["frequency"] = "day"
         payload, url, fetched_at = _read_json(CSI_URL if csi else CNI_URL, params)
         if str(payload.get("code")) != "200":
-            raise ValueError("指数公司历史接口返回错误码")
+            raise MarketDataError("指数公司历史接口返回错误码")
         history = []
         if csi:
             raw = payload.get("data")
             if not isinstance(raw, list) or not raw:
-                raise ValueError("中证指数历史为空")
+                raise MarketDataError("中证指数历史为空")
             for p in raw:
-                if p.get("indexCode") != spec["code"] or p.get("indexNameCnAll") != spec["official_name"]:
-                    raise ValueError("中证指数返回身份与配置不符")
+                if (not isinstance(p, dict) or p.get("indexCode") != spec["code"]
+                        or p.get("indexNameCnAll") != spec["official_name"]):
+                    raise MarketDataError("中证指数返回身份与配置不符")
                 stamp = str(p.get("tradeDate", ""))
                 if not re.fullmatch(r"\d{8}", stamp):
-                    raise ValueError("中证指数日期格式无效")
+                    raise MarketDataError("中证指数日期格式无效")
                 history.append({"date": stamp[:4]+"-"+stamp[4:6]+"-"+stamp[6:], "close": p.get("close")})
             source_name = raw[0]["indexNameCnAll"]
         else:
             data = payload.get("data")
             if not isinstance(data, dict) or data.get("indexCode") != spec["code"] or data.get("indexName") not in spec["source_names"]:
-                raise ValueError("国证指数返回身份与配置不符")
+                raise MarketDataError("国证指数返回身份与配置不符")
             fields, raw = data.get("item"), data.get("data")
             if not isinstance(fields, list) or not isinstance(raw, list) or not raw or "timestamp" not in fields or "close" not in fields:
-                raise ValueError("国证指数历史格式改变或为空")
+                raise MarketDataError("国证指数历史格式改变或为空")
             for p in raw:
-                if not isinstance(p, list) or len(p) != len(fields):
-                    raise ValueError("国证指数日线字段不完整")
+                if not isinstance(p, list) or len(p) != len(fields) or type(p[fields.index("close")]) is bool:
+                    raise MarketDataError("国证指数日线字段不完整")
                 history.append({"date": p[fields.index("timestamp")], "close": float(p[fields.index("close")])})
             history.reverse()  # the documented issuer endpoint returns descending dates
             source_name = data["indexName"]
         provenance = {"provider": "csindex" if csi else "cnindex", "source_url": url,
                       "fetched_at": fetched_at, "source_name": source_name}
+    if history and (not isinstance(history[0]["date"], str) or history[0]["date"] < start):
+        raise MarketDataError("港股指数历史日期越界")
+    return _session_history(history, end, sessions), provenance
+
+
+def _session_history(history, end, sessions):
+    """Select only official sessions and reject any missing day before seeding EMA."""
     previous = ""
     for h in history:
         stamp = h["date"]
         if (not isinstance(stamp, str) or date.fromisoformat(stamp).isoformat() != stamp
-                or not start <= stamp <= end or stamp <= previous or not positive(h["close"])):
-            raise ValueError("港股指数历史日期或收盘无效")
+                or stamp > end or stamp <= previous or not positive(h["close"])):
+            raise MarketDataError("指数历史日期或收盘无效")
         previous = stamp
     # Some issuer feeds include holiday observations. They do not count as EMA sessions.
-    expected = [d for d in sessions if history and d >= history[0]["date"]]
     by_date = {r["date"]: r for r in history}
-    if not expected or any(d not in by_date for d in expected):
-        raise ValueError("港股指数预热历史存在交易日缺口，不能跳过缺日计算EMA")
-    return [by_date[d] for d in expected][-MAX_HISTORY:], provenance
+    if not sessions or any(d not in by_date for d in sessions):
+        raise MarketDataError("指数预热历史存在交易日缺口，不能跳过缺日计算EMA")
+    return [by_date[d] for d in sessions[-MAX_HISTORY:]]
 
 
-def session_window(day, calendar):
+def session_window(day, calendar, required=DISPLAY_DAYS + 1):
     sessions, proofs = [], {}
-    for offset in range(65):
-        stamp = (date.fromisoformat(day) - timedelta(days=offset)).isoformat()
+    end = date.fromisoformat(day)
+    for offset in range(max(65, 2 * required)):
+        stamp = (end - timedelta(days=offset)).isoformat()
         entry = calendar(stamp)
-        if entry.get("date") != stamp or type(entry.get("open")) is not bool:
-            raise ValueError("板块交易日历格式无效")
+        if not isinstance(entry, dict) or entry.get("date") != stamp or type(entry.get("open")) is not bool:
+            raise MarketDataError("板块交易日历格式无效")
         proofs[entry["source_url"]] = {k: entry[k] for k in ("source", "source_url", "fetched_at")}
         if entry["open"]:
             sessions.append(stamp)
-            if len(sessions) == DISPLAY_DAYS + 1:
+            if len(sessions) == required:
                 return sessions, list(proofs.values())
-    raise ValueError("没有取得完整的最近10个交易日及前收盘基准日")
+    raise MarketDataError(f"没有取得完整的最近{required}个交易日")
 
 
 def empty_board(day, message):
-    return {"version": 1, "date": day, "status": "unavailable", "method": METHOD,
+    return {"version": 2, "date": day, "status": "unavailable", "method": METHOD,
             "formula_url": FORMULA_URL, "period": 20, "minimum_history": MIN_HISTORY,
             "groups": [], "observations": [message], "provenance": []}
 
@@ -185,10 +212,9 @@ def collect_sector_board(adapter, day):
                 or not all(isinstance(item.get(k), str) and item[k] for k in ("name", "official_name", "code", "issuer", "currency", "identity_url"))
                 or not isinstance(item.get("source_names"), list) or not item["source_names"]
                 or item["secid"] in seen):
-            raise ValueError("板块指数配置身份无效或重复")
+            raise MarketDataError("板块指数配置身份无效或重复")
         seen.add(item["secid"])
     board = empty_board(day, "按指数本币价格点位计算；观察池包含行业与主题，不代表全部行业，不按个股等权。")
-    start = (date.fromisoformat(day) - timedelta(days=1000)).isoformat()
     for key, name, calendar in (("CN", "A 股行业与主题", adapter.calendar), ("HK", "港股行业与主题", hk_calendar)):
         group_specs = [s for s in specs if s["group"] == key]
         if not group_specs:
@@ -198,25 +224,17 @@ def collect_sector_board(adapter, day):
                  "rows": [], "observations": []}
         board["groups"].append(group)
         try:
-            window, provenance = session_window(day, calendar)
+            # One lookup per date and market, shared by all indices and the Wind fallback.
+            window, provenance = session_window(day, calendar, REQUIRED_SESSIONS)
+            if key == "CN" and window[0] != day:
+                raise MarketDataError("报告日不在内地开市日历中")
             group["dates"] = window[:DISPLAY_DAYS]  # latest on the left
             group["previous_date"] = window[1]
+            group["history_dates"] = window[::-1]
             board["provenance"].extend(dict(p, dataset="sector_board_calendar", group=key) for p in provenance)
         except (RuntimeError, ValueError, KeyError, TypeError, OSError) as exc:
             window = []
-            group["observations"].append(f"交易日历缺失：{exc}")
-
-        history_start = max(start, "2025-01-01") if key == "HK" else start
-        if window and key == "HK":
-            cursor = date.fromisoformat(history_start)
-            while cursor.isoformat() <= window[0]:
-                entry = calendar(cursor.isoformat())
-                if entry["open"]:
-                    group["history_dates"].append(entry["date"])
-                proof = dict({k: entry[k] for k in ("source", "source_url", "fetched_at")}, dataset="sector_board_calendar", group=key)
-                if proof not in board["provenance"]:
-                    board["provenance"].append(proof)
-                cursor += timedelta(days=1)
+            group["observations"].append(f"缺少完整的{REQUIRED_SESSIONS}个交易日日历（{type(exc).__name__}）。")
 
         def collect(spec):
             row = {k: spec[k] for k in ("name", "official_name", "code", "issuer", "currency", "identity_url", "secid")}
@@ -228,21 +246,22 @@ def collect_sector_board(adapter, day):
                 return row
             try:
                 if key == "HK":
-                    history, provenance = fetch_hk_history(spec, history_start, window[0], group["history_dates"])
+                    history, provenance = fetch_hk_history(spec, window[-1], window[0], group["history_dates"])
                 else:
-                    history, provenance = fetch_history(spec, start, window[0])
+                    history, provenance = fetch_history(spec, window[-1], window[0])
+                    history = _session_history(history, window[0], group["history_dates"])
                 points = {h["date"]: h["close"] for h in history}
-                if any(stamp not in points for stamp in window):
-                    raise ValueError("指数日线未覆盖本市场最近10个交易日及前收盘基准；未用旧值填补")
                 series = {h["date"]: h["value"] for h in log_ema_series(history)}
                 values = [{"date": stamp, "value": series[stamp]} for stamp in group["dates"]]
                 if any(p["value"] is None for p in values):
-                    raise ValueError(f"EMA预热不足：每个展示日需要至少{MIN_HISTORY}根有效日线")
-                row.update(status="available", close=points[window[0]],
-                           change_pct=(points[window[0]] / points[window[1]] - 1) * 100,
+                    raise MarketDataError(f"EMA预热不足：每个展示日需要至少{MIN_HISTORY}根有效日线")
+                change = (points[window[0]] / points[window[1]] - 1) * 100
+                if not math.isfinite(change):
+                    raise MarketDataError("板块涨跌幅无效")
+                row.update(status="available", close=points[window[0]], change_pct=change,
                            values=values, history=history, provenance=provenance)
-            except (RuntimeError, ValueError, KeyError, TypeError, OSError) as exc:
-                row["reason"] = str(exc)
+            except (RuntimeError, ValueError, KeyError, TypeError, OSError, OverflowError) as exc:
+                row["reason"] = public_error(exc)
             return row
 
         with ThreadPoolExecutor(max_workers=3) as pool:

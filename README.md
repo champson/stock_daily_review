@@ -10,7 +10,7 @@
 
 `a-stock-data` 是含 Python 代码的技能文件，并非远程 MCP。当前接入它的腾讯指数历史、通达信官网盘后包及中金所官方日行情。每项数据保留实际提供者、URL、抓取时间和上游版本。通达信官网盘后包是该工具包的内部接口，通达信 MCP 是单独的备选通道。
 
-深交所整月日历曾返回 503，随后实际日报运行已恢复并成功校验；备选采用通达信官网完整年度休市表，必须同时覆盖沪深北及中金所、包含全部主要节假日。未发布或不完整的年度会失败，不按普通工作日猜测开市。
+深交所整月日历曾返回 503，随后实际日报运行已恢复并成功校验；备选采用通达信官网完整年度休市表，必须同时覆盖沪深北及中金所，并与核验过的全年休市日期逐日比对。2027 年通达信官方休市表已和港交所列出的内地假日核对，港股按港交所单独归档。未发布或不完整的年度会失败，不按普通工作日猜测开市。
 
 站点 ID 保存在根目录 `.openai/hosting.json`，R2 绑定为 `BUCKET`。当前网站可公开阅读，报告写入使用独立服务端校验。访问受众与任务实时状态以 `get_site` 为准，更新时保留现有设置。
 
@@ -43,7 +43,7 @@ node tests/site/report-validation.test.mjs
 
 `config/review.json` 的 `source_order` 为 a_stock_data → tongdaxin_mcp。主源按模块失败时才调用有经过验证映射的备选；健康模块保留。主源健康时不初始化通达信 MCP，也不要求其 Key。
 
-Wind MCP 在同一日报发布前补齐缺失项：已验收同日 ETF 单位净值、8 个港股板块价格指数历史，以及万得微盘股日频等权指数 `8841431.WI`（全收益），保留主源和 SEPA。使用 `review.wind plan/apply` 及已连接的 Wind Data 工具，原始响应仅保存在私有 `work/`；详见 [Wind 接入和运行步骤](docs/wind.md)。
+Wind MCP 在同一日报发布前补齐缺失项：已验收同日 ETF 单位净值、35 个内地和 9 个港股板块的价格指数历史，以及万得微盘股日频等权指数 `8841431.WI`（全收益），保留主源和 SEPA。使用 `review.wind plan/apply` 及已连接的 Wind Data 工具，原始响应仅保存在私有 `work/`；详见 [Wind 接入和运行步骤](docs/wind.md)。
 
 通达信 MCP URL 为用户确认的 `https://mcp.tdx.com.cn:3001/mcp`，仍只接受官方 `tdx.com.cn` HTTPS 域名。初始化和 tools/list 成功，唯一工具是 `tdx_wenda_quotes`，Schema 快照在 `config/mcp-discovery.json`；实际调用返回 MISSING_API_KEY。用户将配置 Cloud Secrets `TDX_MCP_TOKEN`；官方认证请求头和真实工具映射仍待确认，不猜测 Bearer 或工具名。获取 Key 参考 [官方说明](https://help.tdx.com.cn/tdxclaw/docs/markdown/tdxclaw-api-key-data.html)。
 
@@ -64,6 +64,14 @@ probe 参数文件只含查询问题和分页等业务字段，不能包含密�
 
 后续任务从本站已部署版本恢复固定源码及 requirements-sepa.txt，按 CLOUD_RUN.txt 执行 `python -m review.daily`。SEPA 补充结果写入同一日报的 `sepa` 字段，通过原有写入鉴权保存到 R2；`GET /api/sepa` 只读取该字段与历史日期。SEPA 源失败时保留其他有效复盘模块，旧日报缺少 SEPA 时明确提示。原始候选响应和完整研究归档留在私有工作目录。现有18:00任务保留，不重复创建；任务启用状态以 native 工具为准。
 
+
+## 同日恢复与发布
+
+市场与 SEPA 使用同一份日历和盘后包。开市后共享一次盘后数据采集，暂时失败时最多尝试三次。Wind 按 [接入说明](docs/wind.md) 只补缺失项。
+
+`review.publish` 读取同日报告，补回缺失的证券、已验证净值、板块行情和匹配的跨期端点，重新统计样本与覆盖率。SEPA 和衍生品按完整模块保留，不跨快照拼接候选或期权链。发布后比较完整读回结果及摘要。合并后的报告写回私有输入路径，原始运行状态和线上 SEPA 状态在执行结果中分别显示。遇到冲突时保留线上报告。
+
+旧版日期仍能直接读取。新报告以 SHA-256 为标识存入 R2，校验后仅在原版本未变、有效数据没有减少时更新该日的当前版本。客户端与站点共用 UTF-8 正文大小上限，见 `config/report-limits.json`。
 
 ## GitHub 与 Sites 发布
 

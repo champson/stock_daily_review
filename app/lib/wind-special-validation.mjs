@@ -1,10 +1,10 @@
 import config from '../../config/wind.json' with {type:'json'};
 export function validateWindSpecialIndex(row, reportDate, calendar) {
-    if(row.provider!=='wind')return;
     const identity=config.microcap,p=row.provenance;
+    if(row.matrix_key!==identity.matrix_key && row.provider!=='wind')return;
     const expected=calendar?.date===reportDate && calendar.bias25_dates?.length===25 ? calendar.bias25_dates[23] : null;
     const previous=expected ? row.history.find(h=>h.date===expected)?.close??null : null;
-    if(row.matrix_key!==identity.matrix_key || row.symbol!==identity.wind_code || row.name!==identity.profile_name
+    if(row.provider!=='wind' || row.matrix_key!==identity.matrix_key || row.symbol!==identity.wind_code || row.name!==identity.profile_name
         || row.price_type!=='total_return' || row.currency!=='CNY' || row.unit!=='点'
         || row.price_basis!==identity.price_basis || row.identity_url!==identity.identity_url
         || row.previous_close_date!==expected || row.previous_close!==previous

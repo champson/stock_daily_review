@@ -94,6 +94,47 @@ class DailyJobTests(unittest.TestCase):
             market_collector=kwargs.pop("market_collector", lambda instance, day: market_fixture(day)),
             charts=False, now=NOW, **kwargs)
 
+    def test_private_export_and_retry_can_exceed_mcp_transport_limit(self):
+        from review.daily import with_sepa
+        from review.sepa.mcp_server import MAX_JSON_BYTES, SepaService, Settings
+        from review.sepa.report import build_report
+
+        def large_report(*args, **kwargs):
+            report = build_report(*args, **kwargs)
+            report["rows"][0]["vcp"]["events"] = ["x" * MAX_JSON_BYTES]
+            return report
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            payload = candidates()
+            payload["source"].update(data_date=DAY, fetched_at=NOW.isoformat())
+            payload["rows"].append({"symbol": "sh600519", "name": "无行情"})
+            result = self.call(root, candidate_loader=lambda day: payload,
+                               report_builder=large_report, **fixtures(root))
+            target = root / "archive" / DAY
+            self.assertEqual(result["status"], "completed")
+            self.assertGreater((target / "report.json").stat().st_size, MAX_JSON_BYTES)
+            service = SepaService(Settings(archive_root=target.parent))
+            with self.assertRaisesRegex(ValueError, "大小"):
+                service.report(DAY)
+            # The same immutable archive can be exported repeatedly. Missing
+            # quotes keep a reason, never the provider's exception or path.
+            no_fetch = Mock(side_effect=AssertionError("cannot refresh archived inputs"))
+            retry = self.call(root, candidate_loader=no_fetch)
+            self.assertEqual(retry["status"], "already_completed")
+            for run in (result, retry):
+                combined = with_sepa({"date": DAY, "status": "complete"}, target.parent,
+                                     sepa_runner=Mock(return_value=run))
+                exported = combined["sepa"]
+                self.assertEqual(exported["status"], "partial")
+                self.assertEqual(exported["candidate_count"], 2)
+                self.assertEqual(len(exported["rows"][0]["bars"]), 120)
+                self.assertNotIn("events", exported["rows"][0]["vcp"])
+                self.assertEqual(exported["rows"][1]["reason"], "缺少该证券的同日行情归档。")
+                self.assertNotIn(temporary, json.dumps(exported))
+                self.assertNotIn("Errno", json.dumps(exported))
+            no_fetch.assert_not_called()
+
     def test_closed_official_month_skips_before_candidates_and_is_idempotent(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -119,7 +160,8 @@ class DailyJobTests(unittest.TestCase):
             (original / "run.json").write_text(json.dumps(record))
             before = {p.name: p.read_bytes() for p in (original / "run.json", original / "report.json")}
             no_network = Mock(side_effect=AssertionError("replay must use archived inputs"))
-            with patch("review.sepa.daily._default_adapter", no_network):
+            with patch("review.sepa.daily._default_adapter", no_network), \
+                    patch("review.sepa.mcp_server.MAX_JSON_BYTES", 1):
                 corrected = self.call(root, candidate_loader=no_network, market_collector=no_network)
                 self.assertEqual(corrected["status"], "completed")
                 self.assertEqual(corrected["analysis_version"], 2)

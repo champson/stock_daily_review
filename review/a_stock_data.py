@@ -1,23 +1,23 @@
 """a-stock-data 的复盘适配器；保留上游源、日期、金额单位和覆盖限制。"""
 import functools
-import calendar as month_calendar
 import json
 import math
 import re
 import urllib.request
 from datetime import date, datetime, timedelta
-from pathlib import Path
+from time import sleep
 from zoneinfo import ZoneInfo
 
+from .public_error import MarketDataError, public_error
 from .vendor import astock as api
 from .vendor import convertibles as cb_api
-from .calendar import official_holiday_calendar
+from .calendar import (CalendarArchive, HOLIDAYS_URL, OFFICIAL_URL, archived_holiday_calendar,
+                       official_holiday_calendar, validated_month)
 from .index_history_fallbacks import INDEX_MARKETS, fetch_index_history, fetch_jsl_equal_weight
 
 REPOSITORY = "https://github.com/simonlin1212/a-stock-data"
 REVISION = "29b07d2e37005b9fd568bca1262f6e572b5f9407"
 CB_REVISION = "f21534946c42be3ad048ac938eecb1bad84cb8ab"
-HOLIDAYS_URL = "https://www.tdx.com.cn/url/holiday/"
 # 同日的期货和期权共用官方 CSV/XML，避免重复下载及不同版本混用。
 api._cffex_daily_table = functools.lru_cache(maxsize=4)(api._cffex_daily_table)
 
@@ -35,15 +35,53 @@ def normalize_package(row):
 
 
 class AStockData:
-    def __init__(self, settings, *, package_cache_directory=None):
+    def __init__(self, settings, *, package_cache_directory=None, calendar_fallback=None, report_day=None):
         self.settings = settings
         self.cache = {}
         self.package_cache_directory = package_cache_directory
+        self.calendar_fallback = calendar_fallback or CalendarArchive(settings.get("calendar_archive_directory"))
+        self.report_month = date.fromisoformat(report_day).replace(day=1) if report_day else None
+
+    def prepare_daily_package(self, day):
+        """Resolve one shared snapshot before computing any dependent section.
+
+        Limit retries to the confirmed open day, not every historical anchor.
+        Do not let each downstream consumer start its own round of retries.
+        """
+        error_key = ("package_error", day)
+        self.cache.pop(error_key, None)
+        for attempt, delay in enumerate((0, 1, 2), start=1):
+            if delay:
+                sleep(delay)
+            try:
+                self.package(day)
+                return
+            except (RuntimeError, ValueError, OSError, TypeError, KeyError) as exc:
+                # Keep provider exceptions, URLs and local paths out of published diagnostics.
+                reason = type(exc).__name__
+                # The vendor wraps requests.HTTPError in RuntimeError.
+                response = getattr(exc.__cause__ or exc, "response", None)
+                status = getattr(response, "status_code", None)
+                if isinstance(status, int):
+                    reason = f"HTTP {status}"
+                    if 400 <= status < 500 and status not in (404, 408, 429):
+                        break
+                if isinstance(exc, (TypeError, KeyError)):
+                    break
+        self.cache[error_key] = f"{day} 通达信盘后包未取得或未通过校验（尝试 {attempt} 次，{reason}）"
 
     def package(self, day):
         key = ("package", day)
         if key not in self.cache:
-            load = lambda: records(api.tdx_daily_package(day))
+            if ("package_error", day) in self.cache:
+                raise RuntimeError(self.cache[("package_error", day)])
+
+            def load():
+                rows = records(api.tdx_daily_package(day))
+                if not rows or any(not isinstance(row, dict) or row.get("date") != day for row in rows):
+                    raise MarketDataError("通达信盘后包为空或日期不一致")
+                return rows
+
             if self.package_cache_directory is None:
                 self.cache[key] = load()
             else:
@@ -51,96 +89,49 @@ class AStockData:
                 self.cache[key] = historical_package(self.package_cache_directory, day, REVISION, load)
         return self.cache[key]
 
-    @staticmethod
-    def _validated_month(rows, year, month):
-        expected = {date(year, month, n).isoformat()
-                    for n in range(1, month_calendar.monthrange(year, month)[1] + 1)}
-        if (not isinstance(rows, list) or len(rows) != len(expected)
-                or any(not isinstance(r, dict) or not isinstance(r.get("is_open"), bool)
-                       or r.get("date") not in expected for r in rows)
-                or {r["date"] for r in rows} != expected):
-            raise ValueError("官方月历日期缺失、重复、错月或开市标记异常")
-        return sorted(rows, key=lambda r: r["date"])
+    def _szse_month(self, year, month):
+        return {"rows": validated_month(records(api.trading_calendar(year, month)), year, month),
+                "source": "a-stock-data / 深交所", "source_url": OFFICIAL_URL,
+                "fetched_at": datetime.now(ZoneInfo("Asia/Shanghai")).isoformat()}
+
+    def _tdx_month(self, year, month):
+        key = ("official_holidays_html",)
+        if key not in self.cache:
+            with urllib.request.urlopen(HOLIDAYS_URL, timeout=30) as response:
+                self.cache[key] = response.read(500_000).decode("gb18030")
+        rows = official_holiday_calendar(self.cache[key], year, month)
+        return {"rows": validated_month(rows, year, month),
+                "source": "通达信官方休市表（备选）", "source_url": HOLIDAYS_URL,
+                "fetched_at": datetime.now(ZoneInfo("Asia/Shanghai")).isoformat()}
 
     def calendar_month(self, year, month):
-        """缓存完整且核验过的官方自然月，不用工作日规则补缺日。"""
+        """Cache verified full months and share their original proofs across sections."""
         key = ("calendar_month", year, month)
         error_key = ("calendar_month_error", year, month)
         if key in self.cache:
             return self.cache[key]
         if error_key in self.cache:
-            raise ValueError(self.cache[error_key])
-        try:
+            raise MarketDataError(self.cache[error_key])
+        sources = [("深交所在线月历", self._szse_month)]
+        if self.settings.get("tdx_official_calendar_fallback"):
+            sources.append(("通达信休市表", self._tdx_month))
+            # Avoid a year of live calls for completed EMA and RS history.
+            historical = self.report_month is not None and date(year, month, 1) < self.report_month
+            sources.insert(0 if historical else len(sources),
+                           ("深交所月历归档", self.calendar_fallback.calendar_month))
+            sources.append(("年度休市归档", archived_holiday_calendar))
+        failures = []
+        for label, provider in sources:
             try:
-                rows = self._validated_month(records(api.trading_calendar(year, month)), year, month)
-                source = "a-stock-data / 深交所"
-                url = "https://www.szse.cn/api/report/exchange/onepersistenthour/monthList"
-                warning = None
+                result = provider(year, month)
             except (RuntimeError, ValueError, KeyError, TypeError, OSError) as exc:
-                if not self.settings.get("tdx_official_calendar_fallback"):
-                    raise
-                try:
-                    html_key = ("official_holidays_html",)
-                    if html_key not in self.cache:
-                        with urllib.request.urlopen(HOLIDAYS_URL, timeout=30) as response:
-                            self.cache[html_key] = response.read(500_000).decode("gb18030")
-                    rows = self._validated_month(
-                        official_holiday_calendar(self.cache[html_key], year, month), year, month)
-                    source, url = "通达信官方休市表（备选）", HOLIDAYS_URL
-                    warning = f"深交所月历不可用，已使用完整年度官方休市表：{type(exc).__name__}"
-                except (RuntimeError, ValueError, KeyError, TypeError, OSError) as fallback_exc:
-                    directory = self.settings.get("calendar_archive_directory")
-                    if not directory:
-                        raise
-                    if not isinstance(directory, str):
-                        raise ValueError("官方月历归档目录必须是字符串")
-
-                    def unique_keys(pairs):
-                        result = {}
-                        for name, value in pairs:
-                            if name in result:
-                                raise ValueError("官方月历归档包含重复 JSON 字段")
-                            result[name] = value
-                        return result
-
-                    path = Path(directory) / f"{year:04d}-{month:02d}.json"
-                    with path.open("rb") as stream:
-                        payload = stream.read(131_073)
-                    if len(payload) > 131_072:
-                        raise ValueError("官方月历归档超过大小限制")
-                    archive = json.loads(payload.decode("utf-8"), object_pairs_hook=unique_keys)
-                    fields = {"version", "calendar_month", "source", "source_url", "fetched_at", "rows"}
-                    official_url = "https://www.szse.cn/api/report/exchange/onepersistenthour/monthList"
-                    expected_urls = (f"{official_url}?month={year:04d}-{month:02d}",
-                                     f"{official_url}?month={year:04d}-{month}")
-                    if (not isinstance(archive, dict) or set(archive) != fields
-                            or type(archive.get("version")) is not int or archive["version"] != 1
-                            or archive.get("calendar_month") != f"{year:04d}-{month:02d}"
-                            or archive.get("source") != "深交所（官方月历归档）"
-                            or archive.get("source_url") not in expected_urls
-                            or not isinstance(archive.get("fetched_at"), str)):
-                        raise ValueError("官方月历归档元数据未通过 schema 核验")
-                    fetched = datetime.fromisoformat(archive["fetched_at"])
-                    if fetched.tzinfo is None or fetched.utcoffset() is None:
-                        raise ValueError("官方月历归档获取时间必须包含时区")
-                    if (not isinstance(archive["rows"], list)
-                            or any(not isinstance(row, dict) or set(row) != {"date", "is_open"}
-                                   for row in archive["rows"])):
-                        raise ValueError("官方月历归档逐日字段未通过 schema 核验")
-                    rows = self._validated_month(archive["rows"], year, month)
-                    result = {"rows": rows, "source": archive["source"],
-                              "source_url": archive["source_url"], "fetched_at": archive["fetched_at"],
-                              "warning": (f"深交所在线月历及通达信休市表不可用，使用已核验官方月历归档；"
-                                          f"在线错误：{type(exc).__name__} / {type(fallback_exc).__name__}。")}
-                    self.cache[key] = result
-                    return result
-            result = {"rows": rows, "source": source, "source_url": url, "warning": warning,
-                      "fetched_at": datetime.now(ZoneInfo("Asia/Shanghai")).isoformat()}
-            self.cache[key] = result
-            return result
-        except (RuntimeError, ValueError, KeyError, TypeError, OSError) as exc:
-            self.cache[error_key] = f"{year:04d}-{month:02d} 官方月历不可用：{type(exc).__name__}：{exc}"
-            raise ValueError(self.cache[error_key]) from None
+                failures.append(f"{label}不可用（{type(exc).__name__}）")
+                continue
+            messages = failures + ([result["warning"]] if result.get("warning") else [])
+            self.cache[key] = dict(result, warning="；".join(messages) or None)
+            return self.cache[key]
+        self.cache[error_key] = f"{year:04d}-{month:02d} 官方月历不可用：" + "；".join(failures)
+        raise MarketDataError(self.cache[error_key])
 
     def calendar(self, day):
         parsed = date.fromisoformat(day)
@@ -173,12 +164,12 @@ class AStockData:
                 if anchors[period] is None:
                     issues.append(f"{period} 基准日前20个自然日未找到经官方日历确认的开市日。")
             except (RuntimeError, ValueError, KeyError, TypeError, OSError) as exc:
-                issues.append(f"{period} 基准日未核验：{exc}")
+                issues.append(f"{period} 基准日未核验：{public_error(exc)}")
 
         bias_dates = []
         try:
             if not is_open(parsed):
-                raise ValueError("报告日不是官方开市日")
+                raise MarketDataError("报告日不是官方开市日")
             for offset in range(65):
                 cursor = parsed - timedelta(days=offset)
                 if is_open(cursor):
@@ -186,11 +177,11 @@ class AStockData:
                 if len(bias_dates) == 25:
                     break
             if len(bias_dates) != 25:
-                raise ValueError("最近65个自然日不足25个经官方确认的交易日")
+                raise MarketDataError("最近65个自然日不足25个经官方确认的交易日")
             bias_dates.reverse()
         except (RuntimeError, ValueError, KeyError, TypeError, OSError) as exc:
             bias_dates = []
-            issues.append(f"BIAS25 交易日序列未核验：{exc}")
+            issues.append(f"BIAS25 交易日序列未核验：{public_error(exc)}")
         sources = [{"dataset": "calendar_basis", "calendar_month": f"{year:04d}-{month:02d}",
                     **{k: value[k] for k in ("source", "source_url", "fetched_at")}}
                    for (year, month), value in sorted(used.items())]
@@ -232,7 +223,7 @@ class AStockData:
                 try:
                     history = [r for r in records(api.tencent_kline(symbol, adjust="", start=start, end=day, count=320)) if r["date"] <= day]
                     if not history or history[-1]["date"] != day:
-                        raise ValueError("指数历史未覆盖请求日期")
+                        raise MarketDataError("指数历史未覆盖请求日期")
                 except (RuntimeError, ValueError, OSError):
                     if symbol not in INDEX_MARKETS:
                         raise
@@ -241,12 +232,12 @@ class AStockData:
                     provider, price_basis, volume_unit = "eastmoney", fallback["price_basis"], fallback["volume_unit"]
                 close = history[-1]["close"]
                 if quote and abs(quote["close"] - close) > 0.011:
-                    raise ValueError("指数历史与盘后包收盘价不一致")
+                    raise MarketDataError("指数历史与盘后包收盘价不一致")
                 previous_close = quote["prev_close"] if quote else None
                 if not quote:
                     try:
                         if not self.calendar(day)["open"]:
-                            raise ValueError("报告日未获官方日历确认为开市日")
+                            raise MarketDataError("报告日未获官方日历确认为开市日")
                         previous = None
                         for offset in range(1, 21):
                             candidate = (date.fromisoformat(day) - timedelta(days=offset)).isoformat()
@@ -255,13 +246,13 @@ class AStockData:
                                 previous = calendar
                                 break
                         if previous is None:
-                            raise ValueError("未取得官方前交易日")
+                            raise MarketDataError("未取得官方前交易日")
                         previous_close = next((r["close"] for r in history if r["date"] == previous["date"]), None)
                         sources.append({"dataset": "indices_previous_calendar", **previous})
                         if previous_close is None:
-                            raise ValueError("历史缺少官方前交易日 " + previous["date"])
+                            raise MarketDataError("历史缺少官方前交易日 " + previous["date"])
                     except (RuntimeError, ValueError, KeyError, TypeError, OSError) as exc:
-                        issues.append(f"{symbol} 当日收益留空：{exc}")
+                        issues.append(f"{symbol} 当日收益留空：{public_error(exc)}")
                 row = {"symbol": symbol, "name": item["name"], "date": day, "close": close,
                        "previous_close": previous_close,
                        "amount": quote["amount"] if quote else None, "provider": provider,
@@ -273,7 +264,7 @@ class AStockData:
                 sources.extend(self.provenance("indices", history) if provider == "tencent"
                                else self.external_provenance("indices", history))
             except (RuntimeError, ValueError, OSError) as exc:
-                issues.append(f"{symbol}：{exc}")
+                issues.append(f"{symbol}：{public_error(exc)}")
                 # 北交所腾讯历史接口明确不支持；仅有同日盘后报价时保留日涨跌幅。
                 # 其他指数出现跨源价差时不回退，以免掩盖相互矛盾的收盘价。
                 if symbol.startswith("bj") and quote and quote.get("date") == day:
@@ -293,13 +284,13 @@ class AStockData:
         except (RuntimeError, ValueError, KeyError, TypeError, OSError) as exc:
             convertibles = {"status": "unavailable", "sample_size": 0, "rows": [],
                             "universe_complete": False, "provenance": [],
-                            "observations": [f"可转债及正股映射未取得：{type(exc).__name__}：{exc}"]}
+                            "observations": [f"可转债及正股映射未取得：{public_error(exc)}"]}
         try:
             basis = self.calendar_basis(day)
         except (RuntimeError, ValueError, KeyError, TypeError, OSError) as exc:
             basis = {"date": day, "anchors": {"year": None, "month": None, "week": None},
                      "bias25_dates": [], "provenance": [],
-                     "observations": [f"区间统计交易日历未取得：{type(exc).__name__}：{exc}"]}
+                     "observations": [f"区间统计交易日历未取得：{public_error(exc)}"]}
         try:
             sectors = self.sector_indices(day)
         except (RuntimeError, ValueError, KeyError, TypeError, OSError) as exc:
@@ -308,12 +299,12 @@ class AStockData:
                        "configured_count": len(configured) if isinstance(configured, list) else 0,
                        "sample_size": 0, "previous_trading_date": None,
                        "universe_complete": False, "rows": [], "provenance": [],
-                       "observations": [f"行业观察指数未取得：{type(exc).__name__}：{exc}"]}
+                       "observations": [f"行业观察指数未取得：{public_error(exc)}"]}
         try:
             periods = self.period_prices(day, basis, convertibles)
         except (RuntimeError, ValueError, KeyError, TypeError, OSError) as exc:
             from .period_data import empty_period_prices
-            periods = empty_period_prices(day, basis, f"跨期价格未取得：{type(exc).__name__}：{exc}")
+            periods = empty_period_prices(day, basis, f"跨期价格未取得：{public_error(exc)}")
         result = {"convertibles": convertibles, "calendar_basis": basis, "sector_indices": sectors,
                   "period_prices": periods, "special_indices": self.special_indices(day, basis)}
         if self.settings.get("sector_board"):
@@ -321,7 +312,7 @@ class AStockData:
             try:
                 result["sector_board"] = collect_sector_board(self, day)
             except (RuntimeError, ValueError, KeyError, TypeError, OSError) as exc:
-                result["sector_board"] = empty_board(day, f"板块观察未取得：{exc}")
+                result["sector_board"] = empty_board(day, f"板块观察未取得：{public_error(exc)}")
         return result
 
     def special_indices(self, day, basis):
@@ -350,7 +341,7 @@ class AStockData:
             if previous_close is None:
                 result["observations"].append("前一官方交易日点位未核验，当日收益留空。")
         except (RuntimeError, ValueError, KeyError, TypeError, OSError) as exc:
-            message = f"集思录转债等权未取得：{type(exc).__name__}：{exc}"
+            message = f"集思录转债等权未取得：{public_error(exc)}"
             result["observations"].append(message)
             result["errors"].append({"matrix_key": key, "message": message, "category": "source_failed"})
         return result
@@ -368,14 +359,14 @@ class AStockData:
         parsed = date.fromisoformat(day)
         configured = self.settings.get("sector_indices", [])
         if not isinstance(configured, list):
-            raise ValueError("行业观察指数配置必须为数组")
+            raise MarketDataError("行业观察指数配置必须为数组")
         symbols = set()
         for item in configured:
             if (not isinstance(item, dict) or not isinstance(item.get("symbol"), str)
                     or not re.fullmatch(r"sh\d{6}", item["symbol"])
                     or not isinstance(item.get("name"), str) or not item["name"]
                     or item["symbol"] in symbols):
-                raise ValueError("行业观察指数配置代码、名称无效或重复")
+                raise MarketDataError("行业观察指数配置代码、名称无效或重复")
             symbols.add(item["symbol"])
         result = {"status": "unavailable", "date": day, "label": "中证全指行业观察指数",
                   "configured_count": len(configured), "sample_size": 0, "universe_complete": False,
@@ -388,7 +379,7 @@ class AStockData:
         try:
             current_calendar = self.calendar(day)
             if not current_calendar["open"]:
-                raise ValueError("行业指数报告日未获官方日历确认为开市日")
+                raise MarketDataError("行业指数报告日未获官方日历确认为开市日")
             previous = None
             for offset in range(1, 21):
                 candidate = (parsed - timedelta(days=offset)).isoformat()
@@ -397,9 +388,9 @@ class AStockData:
                     previous = calendar
                     break
             if previous is None:
-                raise ValueError("前20个自然日内未找到官方日历确认的前交易日")
+                raise MarketDataError("前20个自然日内未找到官方日历确认的前交易日")
         except (RuntimeError, ValueError, KeyError, TypeError, OSError) as exc:
-            result["observations"].append(f"行业指数交易日历未取得：{type(exc).__name__}：{exc}")
+            result["observations"].append(f"行业指数交易日历未取得：{public_error(exc)}")
             return result
         previous_date = previous["date"]
         result["previous_trading_date"] = previous_date
@@ -417,24 +408,24 @@ class AStockData:
                     if (not isinstance(stamp, str) or date.fromisoformat(stamp).isoformat() != stamp
                             or stamp < start or stamp > day or stamp <= last_date
                             or not self._positive(quote.get("close"))):
-                        raise ValueError("行业指数历史日期越界、乱序、重复或收盘价无效")
+                        raise MarketDataError("行业指数历史日期越界、乱序、重复或收盘价无效")
                     last_date = stamp
                 if not history or last_date != day:
-                    raise ValueError("行业指数历史没有覆盖报告日")
+                    raise MarketDataError("行业指数历史没有覆盖报告日")
                 anchor = next((r for r in history if r["date"] == previous_date), None)
                 if anchor is None:
-                    raise ValueError(f"行业指数缺少官方前交易日 {previous_date} 的收盘价")
+                    raise MarketDataError(f"行业指数缺少官方前交易日 {previous_date} 的收盘价")
                 close, previous_close = history[-1]["close"], anchor["close"]
                 change = (close / previous_close - 1) * 100
                 if not math.isfinite(change):
-                    raise ValueError("行业指数涨跌幅超出有效数值范围")
+                    raise MarketDataError("行业指数涨跌幅超出有效数值范围")
                 result["provenance"].extend(self.provenance("sector_indices", history))
                 result["rows"].append({"symbol": symbol, "name": item["name"], "date": day,
                                        "close": close, "previous_close": previous_close,
                                        "previous_date": previous_date, "change_pct": change,
                                        "provider": "tencent", "price_basis": "腾讯不复权行业指数日线"})
             except (RuntimeError, ValueError, KeyError, TypeError, OSError) as exc:
-                result["observations"].append(f"{symbol}：{exc}")
+                result["observations"].append(f"{symbol}：{public_error(exc)}")
         result["rows"].sort(key=lambda row: row["change_pct"], reverse=True)
         result["sample_size"] = len(result["rows"])
         if result["sample_size"]:
@@ -465,7 +456,7 @@ class AStockData:
                 continue
             symbol = ("sh" if code.startswith("11") else "sz") + code
             if symbol in seen:
-                raise ValueError("可转债映射代码重复")
+                raise MarketDataError("可转债映射代码重复")
             seen.add(symbol)
             eligible += 1
             quote = package.get(symbol)

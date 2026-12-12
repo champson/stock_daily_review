@@ -12,7 +12,9 @@ python3 -m review.sepa calendar-import \
   --archive-dir work/sepa/calendar
 ```
 
-传入 `--calendar-archive-dir work/sepa/calendar` 以优先读取该目录。仓库的 `config/calendars/` 包含首批已核验的官方月历。新月份可用相同流程归档。
+联合入口 `review.daily` 会让市场、板块和 SEPA 共用一个月历缓存。报告当月先查询深交所，再核验通达信年度休市表。在线来源不可用时，按顺序尝试已显式配置的月历 MCP、`--calendar-archive-dir work/sepa/calendar` 指定的目录、`primary.calendar_archive_directory` 指定的目录（默认 `config/calendars/`），最后尝试已核验的年度休市归档。历史完整月份优先尝试月历 MCP 与上述两个目录，避免为 EMA 和 RS 重复下载一整年日历。所有来源均无法核验的月份保留缺失，报告当月缺失则停止生成。
+
+通达信年度休市表必须覆盖深、沪、京及中金所。2026 年逐日对照深交所 12 个月的开市标志，2027 年与 `config/tdx-calendars/2027.json` 中已对照港交所内地假期表的 18 个工作日休市日核对。任一工作日休市日期缺失或多余，整份年度表均不可用。年度归档的 SHA-256 固定在 `review/calendar.py`，后续年份须先独立核验完整性再添加。新取得的深交所整月数据可按上面的导入命令归档。
 
 如果你拥有可直连的同协议 Streamable HTTP MCP，可在运行环境设置 `SEPA_CALENDAR_MCP_URL` 和可选 `SEPA_CALENDAR_MCP_TOKEN`。工具必须支持 `trading_calendar(year, month)`，并返回同一数据结构。ChatGPT 连接器的工具名只在连接器里有效，Shell 不需要猜测其服务 URL。
 
